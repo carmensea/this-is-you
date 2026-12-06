@@ -12,7 +12,7 @@ from pathlib import Path
 import uvicorn
 from sqlalchemy.orm import sessionmaker
 
-from . import auth
+from . import auth, listen
 from .backup import (
     BackupProblem,
     apply_prune,
@@ -44,11 +44,24 @@ def serve(settings) -> None:
         _lock = hold_service_lock(settings.data_dir)  # Held until this process ends, however it ends.
     except BackupProblem as problem:
         sys.exit(str(problem))
-    print(f"This Is You archive service on http://{settings.host}:{settings.port}\nDocuments are stored in {settings.data_dir}", flush=True)
+    where = f"unix socket {settings.socket}" if settings.socket else f"http://{settings.host}:{settings.port}"
+    print(f"This Is You archive service on {where}\nDocuments are stored in {settings.data_dir}", flush=True)
     # Access logs stay off: request details about health records have no business in a log.
     # Forwarded headers are ignored, so nothing a client sends can change who it appears to be.
     # A client that stops reading cannot hold the service open once it is told to stop. Crashes are already safe.
-    uvicorn.run("this_is_you.main:app_factory", factory=True, host=settings.host, port=settings.port, access_log=False, server_header=False, log_level="warning", proxy_headers=False, timeout_graceful_shutdown=10)
+    options = dict(factory=True, access_log=False, server_header=False, log_level="warning", proxy_headers=False, timeout_graceful_shutdown=10)
+    if settings.socket is None:
+        uvicorn.run("this_is_you.main:app_factory", host=settings.host, port=settings.port, **options)
+        return
+    try:
+        sock = listen.bind(settings.socket)
+    except listen.SocketProblem as problem:
+        sys.exit(str(problem))
+    try:
+        uvicorn.run("this_is_you.main:app_factory", fd=sock.fileno(), **options)
+    finally:
+        sock.close()
+        settings.socket.unlink(missing_ok=True)
 
 
 def _ask_secret(prompt: str, confirm: bool = False) -> str:
@@ -160,6 +173,18 @@ def data_dir_or_none(settings):
     return settings.data_dir if settings.data_dir.is_dir() else None
 
 
+def _listen_line(settings) -> str:
+    if settings.socket is None:
+        return f"{settings.host}:{settings.port}" + ("" if is_loopback_host(settings.host) else " NOT PRIVATE")
+    try:
+        listen.check_parent(settings.socket)
+        folder = "its folder is private"
+    except listen.SocketProblem as problem:
+        folder = f"PROBLEM: {problem}"
+    who = f"only these tailnet logins: {', '.join(sorted(settings.allowed_logins))}" if settings.allowed_logins else "any tailnet login (THIS_IS_YOU_ALLOWED_LOGINS is not set)"
+    return f"unix socket {settings.socket}, mode 660, {folder}; {who}"
+
+
 def _doctor(settings) -> None:
     """Where this archive stands on the things a person can act on. Changes nothing."""
     data = settings.data_dir
@@ -170,7 +195,7 @@ def _doctor(settings) -> None:
     lines = [
         ("Passphrase", "set" if auth.is_configured(sessions) else "NOT SET: run set-passphrase, nothing can be read until then"),
         ("Signed-in devices", str(auth.count_sessions(sessions))),
-        ("Listening on", f"{settings.host}:{settings.port}" + ("" if is_loopback_host(settings.host) else " NOT PRIVATE")),
+        ("Listening on", _listen_line(settings)),
         ("Archive folder", "private to you" if not data.stat().st_mode & 0o077 else "OPEN TO OTHER ACCOUNTS: run chmod 700 on it"),
         ("PDF reader", _reader_line(settings)),
         ("Backup key", "set" if load_key(settings.backup_key_path) else "NOT SET: run backup-key set, Back up now is off until then"),
@@ -196,11 +221,14 @@ def _connector_key(settings) -> None:
 
 def main() -> None:
     os.umask(0o077)  # Everything this process creates is private to this user.
+    if sys.argv[1:] == ["healthcheck"]:  # Needs no archive and no settings checks: only whether the service answers.
+        sys.exit(0 if listen.healthy(os.environ.get("THIS_IS_YOU_SOCKET") or None, int(os.environ.get("THIS_IS_YOU_PORT", "8000"))) else 1)
     parser = argparse.ArgumentParser(prog="this_is_you")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("set-passphrase", help="Set or replace the sign-in passphrase. Signs out every device.")
     commands.add_parser("sign-out-everywhere", help="End every signed-in session, as after losing a device.")
     commands.add_parser("doctor", help="Show where this archive stands on security and backups. Changes nothing.")
+    commands.add_parser("healthcheck", help="Exit 0 if the running service answers its status page. For container health checks.")
     commands.add_parser("connector-key", help="Print the public key to register with Epic on FHIR. Makes the key pair on first use.")
     backup = commands.add_parser("backup", help="Write a backup. Safe while the service runs.")
     backup.add_argument("--to", type=Path, help="Folder to write into. Defaults to the backups folder. Its parent has to exist already.")
