@@ -19,6 +19,8 @@ tiy_configure() {
       PARENT="${TIY_BACKUP_PARENT:-$ROOT/backups}" ;;
     *) echo "unknown mode: $MODE" >&2; return 1 ;;
   esac
+  case "$PORT" in ""|*[!0-9]*) echo "port must be a number, got: $PORT" >&2; return 1 ;; esac
+  if [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ]; then echo "port must be between 1024 and 65535, got: $PORT" >&2; return 1; fi
   DATA="$ROOT/data"; RUN="$ROOT/run"; SECRETS="$ROOT/secrets"; REPORTS="$ROOT/reports"
   ENVFILE="$ROOT/compose.env"; RELEASE="$ROOT/release/current"; SOCKET="$RUN/app.sock"
   DRIVE="$PARENT/backup-drive"; UNIT="$PROJECT-backup"
@@ -26,6 +28,46 @@ tiy_configure() {
   NFT_FILE=/etc/tiy/tiy.nft; NFT_UNIT=tiy-nft.service
   if [ "$MODE" = staging ] && [ "$ROOT" = "$TIY_PROD_ROOT" ]; then echo "staging must not use the production root" >&2; return 1; fi
   if [ "$MODE" = staging ] && [ "$PORT" = "$TIY_PROD_PORT" ]; then echo "staging must not use the production port" >&2; return 1; fi
+}
+
+# Prints every port this deployment family uses, space separated and without repeats: the two defaults plus the
+# effective PORT (they differ only when TIY_PORT overrides). The firewall, the isolation checks and the readiness
+# checks all use this one list, so a changed port is covered everywhere. Needs tiy_configure first.
+tiy_ports() {
+  local out="" p
+  for p in "$TIY_PROD_PORT" "$TIY_STAGING_PORT" "$PORT"; do
+    case " $out " in *" $p "*) ;; *) out="${out:+$out }$p" ;; esac
+  done
+  printf '%s\n' "$out"
+}
+
+# Splits an allowlist on commas and whitespace, requires at least one entry, and requires every entry to look like
+# an email-style login (name@domain, as Tailscale shows it). Prints the clean comma-joined, lower-cased list.
+# Returns 1 and says why on stderr otherwise. An allowlist that parses to nothing would switch the identity check off.
+# usage: tiy_validate_logins STRING
+tiy_validate_logins() {
+  local raw="$1" entry out="" re='^[A-Za-z0-9._+-]+@[A-Za-z0-9][A-Za-z0-9.-]*$'
+  local -a items
+  read -ra items <<<"${raw//,/ }"
+  if [ "${#items[@]}" = 0 ]; then echo "the allowed logins list is empty" >&2; return 1; fi
+  for entry in "${items[@]}"; do
+    if ! [[ "$entry" =~ $re ]]; then echo "not a login (want name@domain): $entry" >&2; return 1; fi
+    entry="$(printf '%s' "$entry" | tr 'A-Z' 'a-z')"
+    case ",$out," in *",$entry,"*) ;; *) out="${out:+$out,}$entry" ;; esac
+  done
+  printf '%s\n' "$out"
+}
+
+# Succeeds when FILE holds a JSON object, which is what `tailscale serve status --json` prints (`{}` when empty).
+# Anything else means the query failed, and it must never be treated as "nothing is served".
+tiy_serve_json_ok() {
+  python3 -I -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    sys.exit(1)
+sys.exit(0 if isinstance(d, dict) else 1)' "$1"
 }
 
 # dc ARGS: docker compose for this mode's project. Needs tiy_configure first.

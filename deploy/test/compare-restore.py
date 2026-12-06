@@ -32,4 +32,5 @@ for label, good in (
 ):
     print(("PASS " if good else "FAIL ") + label)
     failed |= not good
+print("COMPARE-COMPLETE 3 checks")
 sys.exit(1 if failed else 0)

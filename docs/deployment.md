@@ -25,7 +25,7 @@ Both containers have a read-only filesystem, no capabilities and `no-new-privile
 
 **Why the reader has its own container.** Bubblewrap does not run on stock Ubuntu 24.04, on the host or in Docker, even with Docker's seccomp and AppArmor protection turned off. Making it work would mean weakening other protections, so this uses Docker's own isolation instead. The app checks at every start that the reader really has no network and cannot see the archive. If either stops being true, nothing is read. The reader has 2 GB of memory and 64 processes, because local OCR of scanned pages is the heaviest thing it does. Everything else about it stays locked down.
 
-**Port allocation on this host.** Tailscale on this machine already serves other apps on 443 and 8443 to 8449. This deployment uses **8450 (production)** and **8451 (staging)**. The installer reads `tailscale serve status --json`, refuses to continue if the port is taken, and only ever adds its own mapping. It never runs `tailscale serve reset`.
+**Port allocation on this host.** Tailscale on this machine already serves other apps on 443 and 8443 to 8449. This deployment uses **8450 (production)** and **8451 (staging)**. The installer reads `tailscale serve status --json`, refuses to continue if the port is taken, and only ever adds its own mapping. It never runs `tailscale serve reset`. If it cannot read the serve status (command fails, or output is not a JSON object) it stops before changing anything; it never treats a failed read as an empty config. `TIY_PORT` overrides the port: the firewall rule, the isolation checks and the readiness checks all use the effective port in addition to 8450 and 8451, but the ACL snippet only names 8450 and 8451, so add your port there (and a deny test for it).
 
 ## 2. Before you start
 
@@ -69,6 +69,10 @@ sudo deploy/install-production.sh --dry-run --allowed-logins YOUR_LOGIN
 sudo deploy/install-production.sh --allowed-logins YOUR_LOGIN
 ```
 
+**Trust: nothing runs as root from an unverified place.** Before it sources any file, the installer checks its own checkout: every file and folder under `deploy/` and the git data must be a plain file or folder (no symlinks), owned by root or by the user who ran `sudo` (`SUDO_UID`), and not writable by group or others, and every parent folder up to `/` must be owned by root or that user and not writable by anyone else. It also refuses to run if the sudo user is the development account. Otherwise it aborts with the offending paths and changes nothing. So run it from a clone that only you own (for example `~/this-is-you` with mode 0755 and the agent account unable to write there), not from an agent's worktree. Then it requires a clean tree, extracts the exact `HEAD` commit (or `--source-ref`) with `git archive` into a root-only folder under `/run`, and re-runs itself from there. `lib.sh`, `example.env` and `verify-readiness.sh` all come from that staged copy, which is also what is copied to `<root>/release/<commit>`. `--dry-run` as an ordinary user only reports what would be refused.
+
+`--allowed-logins` takes one or more comma- or space-separated logins of the form `name@domain`. An empty list (for example `,,`) or a malformed entry is refused, because an empty list would switch the app's login check off.
+
 It is safe to run again. It refuses to run without root, and `--dry-run` prints every action and changes nothing. In order, it:
 
 1. Checks that the tailscale port is free (reads `tailscale serve status --json`) and that Funnel is off. If not, it stops before changing anything.
@@ -77,9 +81,12 @@ It is safe to run again. It refuses to run without root, and `--dry-run` prints 
 4. Copies the committed code into a root-owned folder (`<root>/release/<commit>`), so the stack never runs from a folder another account can edit.
 5. Writes `<root>/compose.env` (mode 0600, no secrets), builds the image, starts the stack and waits until it is healthy.
 6. Installs a firewall rule in its own nftables table, `inet tiy`, that drops connections from the development account to this machine's tailnet address on ports 8450 and 8451. It never flushes other rules. A small systemd unit, `tiy-nft.service`, restores it at boot.
-7. Publishes with `tailscale serve --bg --https=8450 unix:/srv/this-is-you/run/app.sock`, then confirms Funnel is off for that port.
-8. Installs the daily backup timer for this project (`this-is-you-backup.timer`).
-9. Runs `deploy/verify-readiness.sh` and saves the sanitized report under `<root>/reports/`.
+7. Runs the local half of `deploy/verify-readiness.sh` (`--stage pre`: the development account's isolation, container settings, outbound denial). If any check fails it stops **before publishing**.
+8. Publishes with `tailscale serve --bg --https=8450 unix:/srv/this-is-you/run/app.sock`, then reads the serve status back and requires exactly that one mapping on the port and Funnel off.
+9. Installs the daily backup timer for this project (`this-is-you-backup.timer`).
+10. Runs the rest (`--stage post`: serve mapping, listeners, the app's own probes) and saves the sanitized report under `<root>/reports/`. **If any check fails the installer exits non-zero**, prints the failing check names (never data), and says how to unpublish.
+
+The backup marker on the drive is created by the service account (`setpriv`), never by root, and a symlink or non-regular file in its place is refused without being followed.
 
 It then prints the two commands you run yourself. **The passphrase is never given to the script**:
 
@@ -92,13 +99,14 @@ sudo docker compose -p this-is-you --env-file /srv/this-is-you/compose.env -f /s
 
 ### The tailnet ACL (only the Tailscale owner can do this)
 
-Nothing on this machine can edit your tailnet's access rules, and nothing here tries. **Paste `deploy/tailscale-acl-snippet.json` into the Tailscale admin console** (Access controls), merged into your existing policy. It allows `macbook-air-2` and `iphone193` to reach `voyager:8450` and `8451`, and includes `tests` so the console refuses a policy that would let another device in. Tailscale ACLs only allow, so also make sure no broader existing rule (for example `*:*`) already covers those ports.
+Nothing on this machine can edit your tailnet's access rules, and nothing here tries. **Paste `deploy/tailscale-acl-snippet.json` into the Tailscale admin console** (Access controls), merged into your existing policy. It allows `macbook-air-2` and `iphone193` to reach `voyager:8450` and `8451`. Its `tests` include **accept** assertions for those two and **deny** assertions for an `unapproved-device` placeholder (replace its address with a real device you own, ideally one signed in as you, and add a deny line per other device), so the console refuses a policy that would let another device in. Accept-only tests would also pass under a broad allow rule. Tailscale ACLs only allow, so also make sure no broader existing rule (for example `*:*`) already covers those ports.
 
 Check it:
 
 - **From the admin console:** save with the `tests` block present. A failed test blocks the save. The **Preview rules** tab, for a device other than the two, should show no access to `voyager:8450`.
 - **From an authorized device:** open `https://<machine>.<tailnet>.ts.net:8450`. The sign-in page loads.
-- **From a device that is not authorized:** the same address must time out or be refused, before any page loads. If you see a page, the ACL is too wide.
+- **From a device that is not authorized:** the same address must time out or be refused, before any page loads. If you see a page, the ACL is too wide. For example `curl -sk --max-time 8 https://<machine>.<tailnet>.ts.net:8450/` must fail with curl exit 28 or 7, for each port. Repeat with a device signed in as the owner but not approved: the ACL, not the login allowlist, must be what stops it.
+- **What the report says about this:** nothing on the host can read the ACL or act as an unapproved device, so `verify-readiness.sh` lists these checks as `PENDING-OWNER` and never as `PASS`. Do them and record the outcome yourself; the report's RESULT line shows how many are pending.
 
 **Never run `tailscale funnel`.** It publishes to the public internet. The installer and the verification both check that it is off.
 

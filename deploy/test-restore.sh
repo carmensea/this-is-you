@@ -57,8 +57,13 @@ if [ -n "$file" ]; then
   clean
   feed "$PASSPHRASE" python -m this_is_you restore "$file" --to /data/restore-test >/dev/null 2>&1 && ok "restore to a scratch folder succeeded" || { [ "$dry" = 1 ] && echo "DRY-RUN restore" || bad "restore failed"; }
   if [ "$dry" = 1 ]; then X python -I - /data /data/restore-test; else
+    cmp_out="$(dc exec -T app python -I - /data /data/restore-test <"$HERE/test/compare-restore.py" 2>&1)"; cmp_rc=$?
+    # The comparison must run, exit 0, print exactly three PASS lines and its completion line. Anything else fails.
     while IFS= read -r line; do case "$line" in PASS*) ok "${line#PASS }" ;; FAIL*) bad "${line#FAIL }" ;; esac
-    done < <(dc exec -T app python -I - /data /data/restore-test <"$HERE/test/compare-restore.py" 2>&1 || true)
+    done <<<"$cmp_out"
+    [ "$cmp_rc" = 0 ] || bad "the restore comparison exited with status $cmp_rc"
+    [ "$(printf '%s\n' "$cmp_out" | grep -c '^PASS ')" = 3 ] || bad "the restore comparison did not report three passing checks"
+    printf '%s\n' "$cmp_out" | grep -qx 'COMPARE-COMPLETE 3 checks' || bad "the restore comparison did not print its completion line"
   fi
 
   # Flip one byte in the middle of a copy. The seal must catch it, and nothing may be restored.

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Read-only verification of the private deployment. Run by the admin with sudo. It changes nothing.
-#   sudo deploy/verify-readiness.sh [--production|--staging] [--agent-user NAME] [--report FILE]
+#   sudo deploy/verify-readiness.sh [--production|--staging] [--agent-user NAME] [--report FILE] [--port N] [--stage pre|post|all]
+# The installer runs "pre" before it publishes (local isolation, containers, outbound denial) and "post" afterwards.
 #   deploy/verify-readiness.sh --dry-run          # lists what it checks, needs no privileges
 # Prints PASS/FAIL lines and a RESULT. The output is sanitized: no record data, no secrets, no document names. It only
 # ever asks for HTTP status codes, counts and settings, so it is safe to save and share. The agent-side half runs as the
@@ -9,17 +10,23 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=deploy/lib.sh
 . "$HERE/lib.sh"
-mode=production agent_user=agent report="" dry=0
+mode=production agent_user=agent report="" dry=0 stage=all
 while [ $# -gt 0 ]; do
   case "$1" in
     --production) mode=production ;; --staging) mode=staging ;; --dry-run) dry=1 ;;
-    --agent-user) agent_user="${2:?}"; shift ;; --report) report="${2:?}"; shift ;;
-    -h|--help) sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --agent-user) agent_user="${2:?}"; shift ;; --port) export TIY_PORT="${2:?}"; shift ;;
+    --stage) stage="${2:?}"; shift ;; --report) report="${2:?}"; shift ;;
+    -h|--help) sed -n '2,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
   shift
 done
+case "$stage" in pre|post|all) ;; *) echo "--stage must be pre, post or all" >&2; exit 2 ;; esac
 tiy_configure "$mode"
+PORTS="$(tiy_ports)"; PORTS_RE="$(printf '%s' "$PORTS" | tr ' ' '|')"
+want_pre=0; want_post=0
+[ "$stage" != post ] && want_pre=1
+[ "$stage" != pre ] && want_post=1
 
 if [ "$dry" = 1 ]; then
   cat <<LIST
@@ -29,7 +36,9 @@ DRY RUN: would check ($mode, root $ROOT, port $PORT):
  c. outbound denial from inside each container: TCP 1.1.1.1:443, DNS, UDP, abstract and unix tricks, only the lo interface
  d. tailscale: port $PORT mapped to $SOCKET, funnel off, prior mappings unchanged versus $SERVE_BEFORE
  e. inbound: no new non-loopback listeners versus $SS_BEFORE, host LAN addresses refuse port $PORT
- f. app: sign-in required, tailnet URL reachable from here, development account blocked, wrong Host refused over the socket
+ f. app: with an allowed identity header: signed-out 401, wrong Host 403; a disallowed login 403; exact codes required, curl failures are FAILs
+ h. owner-only steps (ACL deny tests, an unapproved device) are listed as PENDING-OWNER, never PASS
+ (stage: $stage. pre = a b c, post = a-HTTP d e f g h)
  g. no Cloudflare tunnel, no extra tailscale or proxy container
 LIST
   exit 0
@@ -43,25 +52,34 @@ bad() { fail=$((fail+1)); echo "FAIL $1"; }
 note() { echo "NOTE $1"; }
 check() { if [ "$2" = 0 ]; then ok "$1"; else bad "$1${3:+ ($3)}"; fi; }
 section() { printf '\n== %s\n' "$1"; }
-tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+pending=0
+pend() { pending=$((pending+1)); echo "PENDING-OWNER $1"; }
+tmp="$(mktemp -d)"; lpid=""; trap '[ -z "$lpid" ] || kill "$lpid" 2>/dev/null; rm -rf "$tmp"' EXIT
 
 echo "This Is You readiness check: mode=$mode root=$ROOT port=$PORT at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 origin="$(sed -n 's/^TIY_PUBLIC_ORIGIN=//p' "$ENVFILE" 2>/dev/null | head -n1)"
 host="${origin#https://}"
 ts_ip="$(tailscale ip -4 2>/dev/null | head -n1)"
+login="$(sed -n 's/^TIY_ALLOWED_LOGINS=//p' "$ENVFILE" 2>/dev/null | head -n1 | cut -d, -f1)"
 
+if [ "$want_pre" = 1 ]; then
 section "a. Development account isolation ($agent_user)"
 if id -u "$agent_user" >/dev/null 2>&1; then
   # The script is fed on stdin, so the account never needs to read this repository.
-  out="$(sudo -u "$agent_user" env TIY_TS_IP="$ts_ip" TIY_PORTS="$TIY_PROD_PORT $TIY_STAGING_PORT" TIY_STAGING_ROOT="$TIY_STAGING_ROOT" HOME="$(getent passwd "$agent_user" | cut -d: -f6)" \
+  out="$(sudo -u "$agent_user" env TIY_TS_IP="$ts_ip" TIY_PORTS="$PORTS" TIY_STAGING_ROOT="$TIY_STAGING_ROOT" HOME="$(getent passwd "$agent_user" | cut -d: -f6)" \
     bash -s -- "$TIY_PROD_ROOT" "$PARENT/backup-drive" <"$HERE/check-isolation.sh" 2>&1)"; rc=$?
   printf '%s\n' "$out" | grep -E '^(PASS|FAIL|NOTE)' | sed 's/^/  /'
   check "check-isolation.sh passes as $agent_user" "$rc"
 else
   bad "no account named $agent_user to test"
 fi
+fi
+if [ "$want_post" = 1 ]; then
+section "a2. Development account over the tailnet URL ($agent_user)"
 agent_http="$(sudo -u "$agent_user" curl -sk --max-time 4 -o /dev/null -w '%{http_code}' "https://$host/api/status" 2>/dev/null)"
 [ "${agent_http:-000}" = 000 ] && ok "$agent_user cannot reach the app over the tailnet URL" || bad "$agent_user got HTTP $agent_http from the tailnet URL"
+fi
+if [ "$want_pre" = 1 ]; then
 
 section "b. Containers: kernel-enforced settings"
 for svc in app reader; do
@@ -92,7 +110,7 @@ services="$(dc config --services 2>/dev/null | sort | tr '\n' ' ')"
 
 section "c. Outbound traffic actually denied, from inside each container"
 probe='
-import socket
+import socket, sys
 def blocked(f):
     try: f()
     except OSError: return True
@@ -102,7 +120,8 @@ def udp(): s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
 def dns(): socket.getaddrinfo("example.com", 443)
 def dns_ip6(): s = socket.socket(socket.AF_INET6); s.settimeout(3); s.connect(("2606:4700:4700::1111", 443))
 def abstract():
-    s = socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect(b"\0tiy-probe")
+    # A listener really exists on the host under this name. The container must not see it: it has its own network namespace.
+    s = socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect(b"\0" + sys.argv[1].encode())
 def host_docker(): s = socket.socket(socket.AF_UNIX); s.connect("/var/run/docker.sock")
 def host_tailscale(): s = socket.socket(socket.AF_UNIX); s.connect("/var/run/tailscale/tailscaled.sock")
 def host_gateway(): s = socket.socket(); s.settimeout(3); s.connect(("172.17.0.1", 80))
@@ -112,28 +131,54 @@ for name, f in [("TCP to 1.1.1.1:443", tcp), ("UDP to 1.1.1.1:53", udp), ("DNS l
 names = [l.split(":")[0].strip() for l in open("/proc/net/dev").read().splitlines()[2:]]
 print(("PASS " if names == ["lo"] else "FAIL ") + "the only network interface is lo (" + ",".join(names) + ")")
 '
+probe_expected=9
+# A real listener in the host's network namespace, with a random abstract name. It is checked from the host first, so
+# a missing listener cannot make the container's refusal look like isolation.
+lname="tiy-probe-$$-$RANDOM"
+python3 -I -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX); s.bind("\0" + sys.argv[1]); s.listen(5)
+print("ready", flush=True)
+s.settimeout(300)
+try:
+    while True: s.accept()[0].close()
+except OSError: pass' "$lname" >"$tmp/listener.out" 2>&1 &
+lpid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q ready "$tmp/listener.out" 2>/dev/null && break; sleep 0.5; done
+if python3 -I -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect(b"\0" + sys.argv[1].encode())' "$lname" 2>/dev/null; then ok "the host-side abstract listener used by the probe accepts connections"; else bad "the host-side abstract listener did not start, so the abstract-socket probe proves nothing"; fi
+# run_probe SERVICE LABEL CMD...: needs exit 0 and exactly probe_expected results, all PASS.
+run_probe() {
+  local svc="$1" label="$2" res rc line n=0; shift 2
+  res="$(printf '%s' "$probe" | "$@" python -I - "$lname" 2>&1)"; rc=$?
+  if [ "$rc" != 0 ]; then bad "$svc: $label did not run (exit $rc)"; fi
+  while IFS= read -r line; do
+    case "$line" in PASS*) n=$((n+1)); [ "$label" = "docker exec" ] && ok "$svc: ${line#PASS }" ;; FAIL*) n=$((n+1)); bad "$svc: $label: ${line#FAIL }" ;; "") ;; *) bad "$svc: $label: probe error (see logs)" ;; esac
+  done <<<"$res"
+  if [ "$rc" = 0 ] && [ "$n" != "$probe_expected" ]; then bad "$svc: $label gave $n probe results, wanted $probe_expected"
+  elif [ "$rc" = 0 ] && [ "$label" != "docker exec" ] && ! grep -q '^FAIL' <<<"$res"; then ok "$svc: $label ran all $probe_expected probes and showed no leak"; fi
+}
 for svc in app reader; do
   cid="$(dc ps -q "$svc" 2>/dev/null | head -n1)"; [ -n "$cid" ] || { bad "$svc: not running, cannot probe"; continue; }
-  # Same probe through docker exec and, for the app, through compose exec.
-  res="$(printf '%s' "$probe" | docker exec -i "$cid" python -I - 2>&1)"
-  [ -n "$res" ] || res="FAIL probe produced no output"
-  while IFS= read -r line; do
-    case "$line" in PASS*) ok "$svc: ${line#PASS }" ;; FAIL*) bad "$svc: ${line#FAIL }" ;; *) bad "$svc: probe error (see logs)" ;; esac
-  done <<<"$res"
+  run_probe "$svc" "docker exec" docker exec -i "$cid"
 done
-res="$(printf '%s' "$probe" | dc exec -T app python -I - 2>&1 | grep -c '^FAIL')"
-[ "$res" = 0 ] && ok "app: the same probe through docker compose exec shows no leak" || bad "app: compose exec probe found $res leak(s)"
+run_probe app "compose exec" dc exec -T app
+kill "$lpid" 2>/dev/null; lpid=""
+fi
 
+if [ "$want_post" = 1 ]; then
 section "d. Tailscale: allocation, funnel, other mappings"
-tailscale serve status --json >"$tmp/serve-now.json" 2>/dev/null || echo '{}' >"$tmp/serve-now.json"
+if ! { tailscale serve status --json >"$tmp/serve-now.json" 2>/dev/null && tiy_serve_json_ok "$tmp/serve-now.json"; }; then
+  bad "could not read 'tailscale serve status --json', so the mapping, funnel and unchanged-mapping checks cannot run"
+else
 [ "$(tiy_port_state "$tmp/serve-now.json" "$PORT" "$SOCKET")" = ours ] && ok "port $PORT serves only the app's socket" || bad "port $PORT is not mapped to $SOCKET"
 [ "$(tiy_funnel_state "$tmp/serve-now.json" "$PORT")" = off ] && ok "funnel is off for port $PORT (serve config)" || bad "funnel is ON for port $PORT"
 if tailscale funnel status 2>/dev/null | grep -E "(:|\s)$PORT\b" | grep -qi "funnel on"; then bad "tailscale funnel status lists port $PORT as public"; else ok "tailscale funnel status does not list port $PORT as public"; fi
 if [ -r "$SERVE_BEFORE" ]; then
-  diffs="$(tiy_serve_unchanged "$SERVE_BEFORE" "$tmp/serve-now.json" "$TIY_PROD_PORT" "$TIY_STAGING_PORT")"; rc=$?
+  diffs="$(tiy_serve_unchanged "$SERVE_BEFORE" "$tmp/serve-now.json" $PORTS)"; rc=$?
   check "every mapping that existed before the install is unchanged" "$rc" "$(printf '%s' "$diffs" | tr '\n' ';')"
 else
   bad "no pre-install snapshot at $SERVE_BEFORE, so unchanged mappings cannot be proven"
+fi
 fi
 
 section "e. Inbound exposure"
@@ -141,38 +186,42 @@ ss -ltnH 2>/dev/null | awk '{print $4}' | sort -u >"$tmp/ss-now"
 if [ -r "$SS_BEFORE" ]; then
   comm -13 <(sort -u "$SS_BEFORE") "$tmp/ss-now" >"$tmp/ss-new"
   # New listeners on the tailscale address for our own ports are expected. New loopback ones are other local processes.
-  unexpected="$(grep -vE '^(127\.|\[::1\]|::1)' "$tmp/ss-new" | grep -vE "^${ts_ip//./\\.}%tailscale0:($TIY_PROD_PORT|$TIY_STAGING_PORT)$" | grep -vE "^\[?fd7a:[0-9a-f:]+\]?(%tailscale0)?:($TIY_PROD_PORT|$TIY_STAGING_PORT)$" | wc -l)"
+  unexpected="$(grep -vE '^(127\.|\[::1\]|::1)' "$tmp/ss-new" | grep -vE "^${ts_ip//./\\.}%tailscale0:($PORTS_RE)$" | grep -vE "^\[?fd7a:[0-9a-f:]+\]?(%tailscale0)?:($PORTS_RE)$" | wc -l)"
   [ "$unexpected" = 0 ] && ok "no new listener on any non-tailscale, non-loopback address" || bad "$unexpected new listener(s) on other addresses: $(grep -vE '^(127\.|\[::1\]|::1)' "$tmp/ss-new" | tr '\n' ' ')"
   note "$(grep -cE '^(127\.|\[::1\]|::1)' "$tmp/ss-new") new loopback listener(s) since the baseline (other local processes, not ours)"
 else
   bad "no listening-socket baseline at $SS_BEFORE"
 fi
-grep -E ":($TIY_PROD_PORT|$TIY_STAGING_PORT)$" "$tmp/ss-now" | grep -vE "%tailscale0:|^\[?fd7a:" >"$tmp/ss-ours" || true
-[ -s "$tmp/ss-ours" ] && bad "port $PORT is listening on a non-tailscale address: $(tr '\n' ' ' <"$tmp/ss-ours")" || ok "ports $TIY_PROD_PORT and $TIY_STAGING_PORT listen only on the tailscale address, if at all"
+grep -E ":($PORTS_RE)$" "$tmp/ss-now" | grep -vE "%tailscale0:|^\[?fd7a:" >"$tmp/ss-ours" || true
+[ -s "$tmp/ss-ours" ] && bad "port $PORT is listening on a non-tailscale address: $(tr '\n' ' ' <"$tmp/ss-ours")" || ok "ports $PORTS listen only on the tailscale address, if at all"
 lan="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $2, $4}' | grep -vE '^(tailscale0|docker|br-|veth)' | awk '{print $2}' | cut -d/ -f1)"
 for addr in $lan; do
-  for p in "$TIY_PROD_PORT" "$TIY_STAGING_PORT"; do
+  for p in $PORTS; do
     if timeout 3 bash -c "exec 3<>/dev/tcp/$addr/$p" 2>/dev/null; then bad "host address $addr answers on port $p"; else ok "host address $addr refuses port $p"; fi
   done
 done
 [ -n "$lan" ] || note "no LAN address found to test"
-note "also run from another LAN device: nmap -p $TIY_PROD_PORT,$TIY_STAGING_PORT <this machine's LAN address> (expect closed or filtered)"
+note "also run from another LAN device: nmap -p ${PORTS// /,} <this machine's LAN address> (expect closed or filtered)"
 
 section "f. The app"
-if [ -S "$SOCKET" ]; then
-  code() { curl -s --max-time 6 -o /dev/null -w '%{http_code}' --unix-socket "$SOCKET" "$@"; }
-  c1="$(code -H "Host: $host" http://app/api/documents)"
-  case "$c1" in 401|403) ok "sign-in required: the archive refuses an unauthenticated request ($c1)" ;; *) bad "unauthenticated request got $c1, wanted 401 or 403" ;; esac
-  c2="$(code -H "Host: evil.example" http://app/api/documents)"
-  case "$c2" in 400|403|404|421) ok "a wrong Host header over the socket is refused ($c2)" ;; *) bad "a wrong Host header got $c2, wanted a refusal" ;; esac
-  c3="$(code -H "Host: $host" -H "Tailscale-User-Login: intruder@example.invalid" http://app/api/status)"
-  case "$c3" in 2*) bad "a login that is not on the allow list got $c3 from /api/status" ;; *) ok "a login not on the allow list is refused ($c3)" ;; esac
+# Every probe sends a login header and a Host, because the app checks Host and login before the session. A probe that
+# lacks the right ones could be refused for the wrong reason. Exact codes are required, and a curl failure is a FAIL.
+probe_code() { # WANT LABEL CURL-ARGS...
+  local want="$1" label="$2" got rc; shift 2
+  got="$(curl -s --max-time 6 -o /dev/null -w '%{http_code}' --unix-socket "$SOCKET" "$@")"; rc=$?
+  if [ "$rc" != 0 ] || [ "${got:-000}" = 000 ]; then bad "$label: curl failed (exit $rc), no HTTP answer"
+  elif [ "$got" = "$want" ]; then ok "$label ($got)"; else bad "$label: got $got, wanted $want"; fi
+}
+if [ ! -S "$SOCKET" ]; then bad "no socket at $SOCKET"
+elif [ -z "$login" ] || [ -z "$host" ]; then bad "could not read an allowed login and the public host from $ENVFILE, so the identity-based probes cannot run"
 else
-  bad "no socket at $SOCKET"
+  probe_code 401 "allowed login and right Host but no session: sign-in is required" -H "Host: $host" -H "Tailscale-User-Login: $login" http://app/api/documents
+  probe_code 403 "allowed login but wrong Host header is refused" -H "Host: evil.example" -H "Tailscale-User-Login: $login" http://app/api/documents
+  probe_code 403 "a login that is not on the allow list is refused" -H "Host: $host" -H "Tailscale-User-Login: intruder@example.invalid" http://app/api/documents
+  probe_code 403 "no identity header at all is refused" -H "Host: $host" http://app/api/documents
 fi
-tcode="$(curl -sk --max-time 8 -o /dev/null -w '%{http_code}' "$origin/api/status" 2>/dev/null)"
-case "${tcode:-000}" in 000) bad "the tailnet URL did not answer from this host (as root)" ;; *) ok "the tailnet URL answers from this host, as root (HTTP $tcode)" ;; esac
-note "from macbook-air-2 or iphone193: open $origin and sign in. From any other device the connection must fail."
+tcode="$(curl -sk --max-time 8 -o /dev/null -w '%{http_code}' "$origin/api/status" 2>/dev/null)"; trc=$?
+if [ "$trc" != 0 ] || [ "${tcode:-000}" = 000 ]; then bad "the tailnet URL did not answer from this host (curl exit $trc)"; else ok "the tailnet URL answers from this host, as root (HTTP $tcode)"; fi
 
 section "g. No tunnels"
 pgrep -x cloudflared >/dev/null && bad "a cloudflared process is running" || ok "no cloudflared process"
@@ -180,5 +229,12 @@ systemctl list-units --all --no-legend 2>/dev/null | grep -qi cloudflared && bad
 docker ps --format '{{.Image}}' 2>/dev/null | grep -qiE 'cloudflared|tailscale/tailscale' && bad "a tunnel or tailscale container is running" || ok "no tunnel or tailscale container"
 tailscale funnel status 2>/dev/null | grep -qi "funnel on" && bad "tailscale funnel is on for something on this host" || ok "tailscale funnel is off everywhere on this host"
 
-printf '\nRESULT: %s (%d passed, %d failed)\n' "$([ "$fail" = 0 ] && echo PASS || echo FAIL)" "$pass" "$fail"
+section "h. Owner-only checks (the installer cannot do these; each is PENDING-OWNER until you do it, never PASS)"
+pend "ACL: the policy from deploy/tailscale-acl-snippet.json (with its deny tests) is saved in the Tailscale admin console. Nothing on this host can read the ACL."
+pend "ACL: from a device that is NOT approved, a connection to $host:${PORTS// /, } must time out or be refused. Test: curl -sk --max-time 8 $origin/ ; expect curl exit 28 or 7 and no page, for every port in: $PORTS."
+pend "ACL: the owner's login on a third, unapproved device is refused too (the ACL, not the login allowlist, must be what stops it). Same test from that device."
+fi
+
+printf '\nRESULT: %s (%d passed, %d failed, %d PENDING-OWNER, stage %s)\n' "$([ "$fail" = 0 ] && echo PASS || echo FAIL)" "$pass" "$fail" "$pending" "$stage"
+[ "$pending" = 0 ] || echo "Automated checks only. PENDING-OWNER items are NOT passes: do them and record the outcome yourself."
 [ "$fail" = 0 ]

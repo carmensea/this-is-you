@@ -9,7 +9,9 @@
   "hosts": {
     "voyager":        "100.76.66.41",
     "macbook-air-2":  "100.112.176.107",
-    "iphone193":      "100.90.74.29"
+    "iphone193":      "100.90.74.29",
+    // PLACEHOLDER: replace with the address of a device you own that must NOT get in (ideally one signed in as you).
+    "unapproved-device": "100.64.0.250"
   },
 
   "acls": [
@@ -22,9 +24,10 @@
   ],
 
   "tests": [
-    { "src": "macbook-air-2", "accept": ["voyager:8450"] },
-    { "src": "iphone193",     "accept": ["voyager:8450"] }
-    // Add one line per OTHER device you own, to prove it is refused, for example:
-    // { "src": "some-other-device", "deny": ["voyager:8450", "voyager:8451"] }
+    { "src": "macbook-air-2", "accept": ["voyager:8450", "voyager:8451"] },
+    { "src": "iphone193",     "accept": ["voyager:8450", "voyager:8451"] },
+    // Deny assertions: without these the tests would also pass under a broad allow rule. Keep one for every other
+    // device you own, and for any other port you give TIY_PORT. A deny test also fails the save if a wide rule exists.
+    { "src": "unapproved-device", "deny": ["voyager:8450", "voyager:8451"] }
   ]
 }

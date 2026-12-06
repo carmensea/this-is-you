@@ -8,12 +8,40 @@
 # It never reads, prints or logs a passphrase or any record. It only ADDS one tailscale serve mapping and never resets
 # or replaces the others. Staging uses its own root, env file, port, project name and units, so production stays untouched.
 set -euo pipefail
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="$(cd "$HERE/.." && pwd)"
-# shellcheck source=deploy/lib.sh
-. "$HERE/lib.sh"
+# Nothing from the checkout is sourced or run as root until it has been verified (section "Trust" in docs/deployment.md).
+# Plan: verify this checkout, stage the exact HEAD commit into a root-only directory, then re-run this script from there.
+# Every later step (lib.sh, the env template, verify-readiness.sh) comes from that staged, root-owned copy.
+HERE="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd -P "$HERE/.." && pwd)"
 
-mode=production dry=0 logins="${TIY_ALLOWED_LOGINS:-}" agent_user=agent origin="" ref=HEAD skip_verify=0
+# BEGIN verify-tree (the self-test in deploy/test/ extracts this function, so keep the markers)
+# tiy_verify_tree DIR OK_UID [CEILING]: succeeds only if everything under DIR is a plain file or directory (no symlinks),
+# owned by root or OK_UID, and not writable by group or others, and every parent directory of DIR up to / (or up to,
+# not including, CEILING) is owned by root or OK_UID and not writable by group or others. Prints each problem.
+tiy_verify_tree() {
+  local dir="$1" ok_uid="$2" ceiling="${3:-}" bad=0 rec u m y p
+  if [ -L "$dir" ] || [ ! -d "$dir" ]; then echo "not a real directory: $dir" >&2; return 1; fi
+  dir="$(cd -P "$dir" && pwd)"
+  while IFS= read -r -d '' rec; do
+    IFS=' ' read -r u m y p <<<"$rec"
+    case "$y" in f|d) ;; *) echo "not a plain file or directory (type $y): $p" >&2; bad=1; continue ;; esac
+    if [ "$u" != 0 ] && [ "$u" != "$ok_uid" ]; then echo "owned by uid $u: $p" >&2; bad=1; fi
+    if [ $(( 8#$m & 8#022 )) != 0 ]; then echo "writable by group or others (mode $m): $p" >&2; bad=1; fi
+  done < <(find "$dir" -printf '%U %m %y %p\0')
+  p="$dir"
+  while [ "$p" != / ]; do
+    p="$(dirname "$p")"
+    if [ -n "$ceiling" ] && [ "$p" = "$ceiling" ]; then break; fi
+    read -r u m < <(stat -c '%u %a' "$p")
+    if [ "$u" != 0 ] && [ "$u" != "$ok_uid" ]; then echo "parent directory owned by uid $u: $p" >&2; bad=1; fi
+    if [ $(( 8#$m & 8#022 )) != 0 ]; then echo "parent directory writable by group or others (mode $m): $p" >&2; bad=1; fi
+  done
+  return "$bad"
+}
+# END verify-tree
+
+mode=production dry=0 logins="${TIY_ALLOWED_LOGINS:-}" agent_user=agent origin="" ref=HEAD skip_verify=0 staged=""
+orig_args=("$@")
 usage() { sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -25,11 +53,70 @@ while [ $# -gt 0 ]; do
     --origin) origin="${2:?}"; shift ;;
     --source-ref) ref="${2:?}"; shift ;;
     --skip-verify) skip_verify=1 ;;
+    --staged) staged="${2:?}"; shift ;;   # internal: set by the first stage when it re-runs itself from the staged copy
     -h|--help) usage 0 ;;
     *) echo "Unknown option: $1" >&2; usage 2 >&2 ;;
   esac
   shift
 done
+boot_die() { printf 'ABORT: %s\n' "$*" >&2; exit 1; }
+if [ "$(id -u)" = 0 ]; then enforce=1; else enforce=0; fi
+if [ "$dry" = 0 ] && [ "$enforce" = 0 ]; then boot_die "run this with sudo (or use --dry-run to look first)."; fi
+
+# Who may own the code that runs as root: root, and the person who ran sudo. Never the development account.
+ok_uid="${SUDO_UID:-0}"
+case "$ok_uid" in ""|*[!0-9]*) boot_die "SUDO_UID is not a number." ;; esac
+if [ -n "$staged" ]; then ok_uid=0; fi
+if id -u "$agent_user" >/dev/null 2>&1 && [ "$(id -u "$agent_user")" = "$ok_uid" ] && [ "$ok_uid" != 0 ]; then
+  boot_die "this was started through sudo by the development account ($agent_user). Run it as the admin."
+fi
+
+bootstrap_check() { # DIR...: verify trees, abort (as root) or just warn (not root, dry run only)
+  local d problems
+  for d in "$@"; do
+    if problems="$(tiy_verify_tree "$d" "$ok_uid" 2>&1)"; then continue; fi
+    if [ "$enforce" = 1 ]; then printf '%s\n' "$problems" >&2; boot_die "$d is not safe to run as root (see above). Run the installer from a checkout that only root or you can write, in directories only root or you can write. Nothing was changed."; fi
+    printf '%s\n' "$problems" | head -n 3 >&2
+    echo "NOTE dry run as a normal user: $d would be REFUSED when run with sudo ($(printf '%s\n' "$problems" | wc -l) problems, first few above)." >&2
+  done
+}
+if [ -n "$staged" ]; then
+  bootstrap_check "$HERE"     # the staged copy: everything root-owned
+else
+  gd="$REPO/.git"; gd_dirs=()
+  if [ -f "$gd" ]; then gd="$(sed -n 's/^gitdir: //p' "$gd")"; fi   # a linked worktree keeps its git data elsewhere
+  [ -d "$gd" ] || boot_die "no git data found for $REPO. The installer needs a git checkout."
+  gd_dirs+=("$gd")
+  if [ -f "$gd/commondir" ]; then gd_dirs+=("$(cd -P "$gd" && cd -P "$(cat commondir)" && pwd)"); fi
+  bootstrap_check "$HERE" "${gd_dirs[@]}"
+  # Stage the exact commit. The tree must be clean, so what runs is what is committed.
+  git_safe() { GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c safe.directory="$REPO" -C "$REPO" "$@"; }
+  if [ -n "$(git_safe status --porcelain --untracked-files=no)" ]; then
+    if [ "$dry" = 1 ]; then echo "NOTE the tree has uncommitted changes. A real run would refuse until they are committed."; else boot_die "uncommitted changes in $REPO. Commit them first: only a committed tree is installed."; fi
+  fi
+  full_sha="$(git_safe rev-parse --verify "$ref^{commit}")" || boot_die "cannot resolve $ref"
+  if [ "$dry" = 1 ]; then
+    echo "DRY-RUN would stage commit $full_sha with git archive into a root-only temp directory, then re-run $HERE/install-production.sh from there."
+    staged_dir="" # the rest of the dry run reads this checkout, which is harmless without root
+  else
+    staged_dir="$(mktemp -d /run/tiy-stage.XXXXXX)"; chmod 0755 "$staged_dir"
+    git_safe archive "$full_sha" | tar -x --no-same-owner --no-same-permissions -C "$staged_dir"
+    chown -R root:root "$staged_dir"; chmod -R go-w "$staged_dir"
+    printf '%s\n' "$full_sha" >"$staged_dir/.tiy-sha"; chmod 0644 "$staged_dir/.tiy-sha"
+    exec "$staged_dir/deploy/install-production.sh" --staged "$staged_dir" "${orig_args[@]}"
+  fi
+fi
+# From here on the code comes from a verified location (or this is a harmless non-root dry run).
+# shellcheck source=deploy/lib.sh
+. "$HERE/lib.sh"
+sha=""
+if [ -n "$staged" ]; then
+  [ "$staged" = "$REPO" ] || boot_die "staged directory mismatch."
+  sha="$(cut -c1-12 "$REPO/.tiy-sha")"
+else
+  sha="$(printf '%s' "$full_sha" | cut -c1-12)"
+fi
+
 tiy_configure "$mode"
 
 say() { printf '%s\n' "$*"; }
@@ -46,10 +133,10 @@ write_file() {
 }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-if [ "$dry" = 0 ] && [ "$(id -u)" != 0 ]; then die "run this with sudo (or use --dry-run to look first)."; fi
 [ "$dry" = 1 ] && say "DRY RUN: nothing below is changed. Read-only probes still run."
 [ -n "$logins" ] || die "give --allowed-logins (comma-separated tailnet logins allowed to sign in)."
-case "$logins" in *[!A-Za-z0-9@._,+-]*) die "--allowed-logins has characters that cannot be in a login." ;; esac
+# An empty parsed list would switch the app's identity check off, so it is refused, as is any entry that is not name@domain.
+logins="$(tiy_validate_logins "$logins")" || die "--allowed-logins must be one or more logins like name@example.com, separated by commas."
 say "Mode: $mode  root: $ROOT  port: $PORT  project: $PROJECT"
 
 # ---------------------------------------------------------------- 0. preflight (read-only)
@@ -80,8 +167,19 @@ case "$origin" in https://*:"$PORT") ;; *) die "origin must be https://HOST:$POR
 say "tailnet address $ts_ip4${ts_ip6:+ and $ts_ip6}; the app will answer on $origin"
 
 # The port check happens now, before anything is changed, and again just before publishing.
-serve_now="$(mktemp)"; trap 'rm -f "$serve_now"' EXIT
-current_serve() { if have tailscale && tailscale serve status --json >"$serve_now" 2>/dev/null; then :; else echo '{}' >"$serve_now"; fi; }
+serve_now="$(mktemp)"
+cleanup() { rm -f "$serve_now"; if [ -n "$staged" ]; then rm -rf "$staged"; fi; }
+trap cleanup EXIT
+# A failed or unreadable query is never treated as an empty config: that could hide a mapping on our port.
+# Only a machine without tailscale (dry run) gets an empty one.
+current_serve() {
+  if have tailscale; then
+    if tailscale serve status --json >"$serve_now" 2>/dev/null && tiy_serve_json_ok "$serve_now"; then return 0; fi
+    if [ "$dry" = 1 ]; then echo "NOTE could not read tailscale serve status here; a real run would abort. Using an empty config for this dry run."; echo '{}' >"$serve_now"; return 0; fi
+    die "could not read 'tailscale serve status --json' (or it was not valid). Nothing was changed. Check that tailscaled is running and that you are root."
+  fi
+  echo '{}' >"$serve_now"
+}
 current_serve
 state="$(tiy_port_state "$serve_now" "$PORT" "$SOCKET")"
 say "tailscale port $PORT: $state"
@@ -105,6 +203,17 @@ add_account this-is-you-reader 10002
 getent group 10004 >/dev/null || run groupadd --system --gid 10004 this-is-you-shared
 if getent passwd 10003 >/dev/null; then say "NOTE: an old proxy account (uid 10003) exists. It is no longer used. Remove it when you like: userdel $(getent passwd 10003 | cut -d: -f1)"; fi
 
+# The marker lives on a drive the app can write, so root never creates or changes it. It is created by the service
+# account (so a planted symlink can only point where that account could already write), and an existing symlink or
+# non-regular file is refused without being followed.
+ensure_marker() {
+  local marker="$DRIVE/.this-is-you-backups"
+  if [ -L "$marker" ]; then die "$marker is a symlink. Remove it yourself; it was not followed."; fi
+  if [ -e "$marker" ] && [ ! -f "$marker" ]; then die "$marker exists but is not a regular file. Refusing to use it."; fi
+  have setpriv || [ "$dry" = 1 ] || die "setpriv (util-linux) is required."
+  run setpriv --reuid=10001 --regid=10001 --clear-groups sh -c 'set -C; [ -f "$1" ] || : >"$1"' sh "$marker"
+}
+
 # ---------------------------------------------------------------- 2. directories
 step "2. Directories"
 run install -d -m 0711 -o root -g root "$ROOT"
@@ -116,9 +225,10 @@ run install -d -m 0755 -o root -g root "$ROOT/release"
 if [ "$mode" = production ]; then
   run install -d -m 0711 -o root -g root "$PARENT"
   if mountpoint -q "$DRIVE" 2>/dev/null; then
-    run touch "$DRIVE/.this-is-you-backups"
-    run chown 10001:10001 "$DRIVE" "$DRIVE/.this-is-you-backups"
+    [ ! -L "$DRIVE" ] || die "$DRIVE is a symlink. Refusing to touch it."
+    run chown -h 10001:10001 "$DRIVE"
     run chmod 0700 "$DRIVE"
+    ensure_marker
     say "backup drive ready at $DRIVE"
   else
     run install -d -m 0700 -o root -g root "$DRIVE"
@@ -127,7 +237,7 @@ if [ "$mode" = production ]; then
 else
   run install -d -m 0711 -o root -g root "$PARENT"
   run install -d -m 0700 -o 10001 -g 10001 "$DRIVE"
-  run install -m 0600 -o 10001 -g 10001 /dev/null "$DRIVE/.this-is-you-backups"
+  ensure_marker
   say "staging backups go to $DRIVE, on the system disk, because staging holds only synthetic data"
 fi
 
@@ -154,14 +264,13 @@ fi
 step "4. Root-owned copy of the code"
 # The stack is built and run from a copy only root can change, never from a folder another account can write to.
 # Only committed files are used, so what runs is what was reviewed.
-sha="$(git -c safe.directory="$REPO" -C "$REPO" rev-parse --short=12 "$ref")"
-if [ -n "$(git -c safe.directory="$REPO" -C "$REPO" status --porcelain 2>/dev/null)" ]; then say "NOTE: uncommitted changes in $REPO are NOT included. Only $ref ($sha) is."; fi
 rel="$ROOT/release/$sha"
 if [ -d "$rel" ] && [ -f "$rel/.complete" ]; then say "release $sha already in place"; else
   run rm -rf "$rel"
   run install -d -m 0755 -o root -g root "$rel"
-  if [ "$dry" = 1 ]; then say "DRY-RUN would run: git archive $ref | tar -x -C $rel, then chown -R root:root"; else
-    git -c safe.directory="$REPO" -C "$REPO" archive "$ref" | tar -x --no-same-owner -C "$rel"
+  if [ "$dry" = 1 ]; then say "DRY-RUN would run: copy the staged, verified tree of commit $sha into $rel, then chown -R root:root"; else
+    # $REPO is the staged copy made from the exact commit, so this is the same tree that was verified.
+    cp -a "$REPO/." "$rel/"; rm -f "$rel/.tiy-sha"
     chown -R root:root "$rel"; touch "$rel/.complete"
   fi
 fi
@@ -170,14 +279,14 @@ run ln -sfn "$rel" "$RELEASE"
 # ---------------------------------------------------------------- 5. env file
 step "5. Environment file (no secrets in it)"
 render_env() {
-  # Rendered from deploy/example.env, so the template is the one reference for what exists.
+  # Rendered from the staged deploy/example.env, so the template is the one reference for what exists.
   sed -e "s|^TIY_VERSION=.*|TIY_VERSION=$sha|" \
       -e "s|^TIY_PUBLIC_ORIGIN=.*|TIY_PUBLIC_ORIGIN=$origin|" \
       -e "s|^TIY_ALLOWED_LOGINS=.*|TIY_ALLOWED_LOGINS=$logins|" \
       -e "s|^TIY_DATA_DIR=.*|TIY_DATA_DIR=$DATA|" \
       -e "s|^TIY_RUN_DIR=.*|TIY_RUN_DIR=$RUN|" \
       -e "s|^TIY_BACKUP_PARENT=.*|TIY_BACKUP_PARENT=$PARENT|" \
-      "$REPO/deploy/example.env" | grep -v '^#' | grep -v '^$'
+      "$HERE/example.env" | grep -v '^#' | grep -v '^$'
   echo "TIY_MODE=$mode"
 }
 render_env | write_file "$ENVFILE" 0600 root:root
@@ -196,9 +305,10 @@ fi
 # ---------------------------------------------------------------- 7. nftables
 step "7. Firewall rule: the development account cannot connect to the app over the tailnet interface"
 nft_content() {
-  local v6=""
+  local v6="" nft_ports
+  nft_ports="$(tiy_ports | sed 's/ /, /g')"
   if [ -n "$ts_ip6" ]; then
-    v6="    meta skuid $agent_uid ip6 daddr $ts_ip6 tcp dport { $TIY_PROD_PORT, $TIY_STAGING_PORT } counter drop comment \"no development-agent access to the app\""
+    v6="    meta skuid $agent_uid ip6 daddr $ts_ip6 tcp dport { $nft_ports } counter drop comment \"no development-agent access to the app\""
   fi
   cat <<NFT
 # Managed by deploy/install-production.sh. Own table only: other rules are never flushed or touched.
@@ -207,7 +317,7 @@ delete table inet tiy
 table inet tiy {
   chain output {
     type filter hook output priority 0; policy accept;
-    meta skuid $agent_uid ip daddr $ts_ip4 tcp dport { $TIY_PROD_PORT, $TIY_STAGING_PORT } counter drop comment "no development-agent access to the app"
+    meta skuid $agent_uid ip daddr $ts_ip4 tcp dport { $nft_ports } counter drop comment "no development-agent access to the app"
 $v6
   }
 }
@@ -238,6 +348,21 @@ if [ "$dry" = 1 ]; then say "DRY-RUN would run: nft -c -f $NFT_FILE (syntax chec
   systemctl daemon-reload; systemctl enable "$NFT_UNIT" >/dev/null; systemctl restart "$NFT_UNIT"
 fi
 
+# ---------------------------------------------------------------- 7b. local checks, BEFORE anything is published
+step "7b. Local isolation checks before publishing (agent account, containers, outbound denial)"
+report="$REPORTS/readiness-$(date -u +%Y%m%dT%H%M%SZ).txt"
+# One call, so the same environment (root, backup parent, effective port) reaches the checker in every stage.
+verify() { # STAGE: pre or post
+  env TIY_ROOT="$ROOT" TIY_PORT="$PORT" TIY_BACKUP_PARENT="$PARENT" "$HERE/verify-readiness.sh" "--$mode" --agent-user "$agent_user" --stage "$1"
+}
+if [ "$skip_verify" = 1 ]; then say "SKIPPED (--skip-verify). Publishing without the pre-publish checks; the final exit status will be non-zero."
+elif [ "$dry" = 1 ]; then say "DRY-RUN would run: $HERE/verify-readiness.sh --$mode --agent-user $agent_user --stage pre (aborts before publishing if any check fails), saving to $report"; "$HERE/verify-readiness.sh" "--$mode" --stage pre --dry-run | sed 's/^/    | /'
+else
+  if verify pre | tee "$report"; then pre_rc=0; else pre_rc=${PIPESTATUS[0]}; fi
+  chmod 0600 "$report"
+  [ "$pre_rc" = 0 ] || die "local checks FAILED (listed above as FAIL lines; report $report). Nothing was published to the tailnet. Fix them and run this again."
+fi
+
 # ---------------------------------------------------------------- 8. publish
 step "8. Publish on the tailnet, port $PORT only"
 current_serve
@@ -250,9 +375,14 @@ case "$state" in
     if [ "$dry" = 1 ]; then say "DRY-RUN would run: tailscale serve --bg --https=$PORT unix:$SOCKET"; else tailscale serve --bg --https="$PORT" "unix:$SOCKET"; fi ;;
 esac
 if [ "$dry" = 0 ]; then
+  # Read it back: exactly our one mapping on this port, and Funnel off.
   current_serve
+  [ "$(tiy_port_state "$serve_now" "$PORT" "$SOCKET")" = ours ] || die "after publishing, port $PORT is not mapped to exactly $SOCKET. Check: tailscale serve status"
+  say "port $PORT maps to exactly $SOCKET"
   [ "$(tiy_funnel_state "$serve_now" "$PORT")" = off ] || die "Funnel is on for port $PORT. Run: tailscale funnel --https=$PORT off"
   say "funnel is off for port $PORT"
+else
+  say "DRY-RUN would then read tailscale serve status again and require exactly one mapping $PORT -> $SOCKET with Funnel off"
 fi
 
 # ---------------------------------------------------------------- 9. backup timer
@@ -284,14 +414,18 @@ run systemctl daemon-reload
 if [ "$mode" = production ]; then run systemctl enable --now "$UNIT.timer"; else say "staging timer installed but not enabled. test-restore.sh makes its own backup."; fi
 
 # ---------------------------------------------------------------- 10. verification
-step "10. Verification"
-report="$REPORTS/readiness-$(date -u +%Y%m%dT%H%M%SZ).txt"
-if [ "$skip_verify" = 1 ]; then say "skipped (--skip-verify)"
-elif [ "$dry" = 1 ]; then say "DRY-RUN would run: $HERE/verify-readiness.sh --$mode --agent-user $agent_user, saving its sanitized output to $report"
+step "10. Verification after publishing (mapping, listeners, the app's own probes)"
+exit_code=0
+if [ "$skip_verify" = 1 ]; then say "skipped (--skip-verify)"; exit_code=4
+elif [ "$dry" = 1 ]; then say "DRY-RUN would run: $HERE/verify-readiness.sh --$mode --agent-user $agent_user --stage post, appending to $report, and exit non-zero if any check fails"; "$HERE/verify-readiness.sh" "--$mode" --stage post --dry-run | sed 's/^/    | /'
 else
-  if "$HERE/verify-readiness.sh" "--$mode" --agent-user "$agent_user" | tee "$report"; then rc=0; else rc=$?; fi
+  if verify post | tee -a "$report"; then rc=0; else rc=${PIPESTATUS[0]}; fi
   chmod 0600 "$report"; say "report saved: $report"
-  [ "$rc" = 0 ] || say "Some checks FAILED. Read the report. Nothing has been imported, so nothing is at risk yet."
+  if [ "$rc" != 0 ]; then
+    exit_code=1
+    say "READINESS FAILED. These checks failed (names only):"; grep '^FAIL' "$report" | sed 's/^/  /' || true
+    say "The app IS published on the tailnet. Do not import anything until the failures are fixed. To unpublish: tailscale serve --https=$PORT off"
+  fi
 fi
 
 # ---------------------------------------------------------------- next steps
@@ -305,4 +439,5 @@ cat <<NEXT
   4. Open $origin from the authorized devices.
 NEXT
 [ "$dry" = 1 ] && say "Dry run finished. Nothing was changed."
-exit 0
+[ "$exit_code" = 0 ] || say "EXIT $exit_code: the installation is not verified."
+exit "$exit_code"
