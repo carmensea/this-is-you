@@ -1,33 +1,47 @@
-// HuJSON (JSON with comments). The tailnet OWNER must paste this into the Tailscale admin console:
-// https://login.tailscale.com/admin/acls/file . Nothing on this machine can or does edit the ACL.
-//
-// Merge these entries into the existing file; do not replace the file. They only ADD access for two devices.
-// Tailscale ACLs are allow-lists, so this restricts port 8450 only if NO other rule already grants it. Look for any
-// broad rule such as {"src": ["*"], "dst": ["*:*"]} or a wide group rule, and narrow it so it does not cover
-// voyager:8450 and voyager:8451. The "tests" below fail the save if the policy ever lets another device in.
+// HuJSON (JSON with comments). Paste/merge into the Tailscale admin console:
+//   Access controls -> JSON editor.   Steps and the reasoning: docs/tailscale-acl.md
+// Nothing on the host edits the ACL. All values below are PLACEHOLDERS; the owner substitutes real ones.
+// This is a MERGE snippet: add these entries to your existing file. Section "acls"/"grants" needs the
+// narrowing described in docs/tailscale-acl.md for your starting policy (allow-all, acls, or grants).
 {
+  "tagOwners": {
+    // Only these people may put tag:archive on a node. Use YOUR admin login (placeholder).
+    "tag:archive": ["you@example.com"]
+  },
+
   "hosts": {
-    "voyager":        "100.76.66.41",
-    "macbook-air-2":  "100.112.176.107",
-    "iphone193":      "100.90.74.29",
-    // PLACEHOLDER: replace with the address of a device you own that must NOT get in (ideally one signed in as you).
-    "unapproved-device": "100.64.0.250"
+    // Hosts aliases are IP shortcuts. Placeholders: use the 100.x address shown in Machines.
+    "laptop":    "100.64.0.1",
+    "phone":     "100.64.0.2",
+    "voyager":   "100.64.0.10",  // the host's main node (serves the other apps)
+    "other-dev": "100.64.0.99"   // any other device of yours that must NOT reach the archive
   },
 
   "acls": [
-    // Production (8450) and the staging copy (8451): these two devices only.
+    // The ONE new rule: the two authorized devices -> archive, HTTPS only.
     {
       "action": "accept",
-      "src":    ["macbook-air-2", "iphone193"],
-      "dst":    ["voyager:8450", "voyager:8451"]
+      "src":    ["laptop", "phone"],
+      "dst":    ["tag:archive:443"]
     }
+    // ALSO REQUIRED if your policy has a broad rule such as {"src":["*"],"dst":["*:*"]}:
+    // change its dst as shown in docs/tailscale-acl.md section "Narrowing the broad rule",
+    // for example  "dst": ["autogroup:member:*"]  (keeps every untagged device reachable, excludes tag:archive).
   ],
 
   "tests": [
-    { "src": "macbook-air-2", "accept": ["voyager:8450", "voyager:8451"] },
-    { "src": "iphone193",     "accept": ["voyager:8450", "voyager:8451"] },
-    // Deny assertions: without these the tests would also pass under a broad allow rule. Keep one for every other
-    // device you own, and for any other port you give TIY_PORT. A deny test also fails the save if a wide rule exists.
-    { "src": "unapproved-device", "deny": ["voyager:8450", "voyager:8451"] }
+    // Authorized devices reach the archive.
+    {"src": "laptop", "accept": ["tag:archive:443"]},
+    {"src": "phone",  "accept": ["tag:archive:443"]},
+
+    // Existing access to the host's other apps must still work (the save is refused if it broke).
+    {"src": "laptop", "accept": ["voyager:443", "voyager:8443", "voyager:8444", "voyager:8445",
+                                 "voyager:8446", "voyager:8447", "voyager:8448", "voyager:8449"]},
+    {"src": "phone",  "accept": ["voyager:443", "voyager:8443", "voyager:8444", "voyager:8445",
+                                 "voyager:8446", "voyager:8447", "voyager:8448", "voyager:8449"]},
+
+    // Everyone else is shut out of the archive, on 443 and on any other port.
+    {"src": "other-dev", "deny": ["tag:archive:443", "tag:archive:80", "tag:archive:22"]},
+    {"src": "voyager",   "deny": ["tag:archive:443", "tag:archive:80", "tag:archive:22"]}
   ]
 }
