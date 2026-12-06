@@ -144,7 +144,7 @@ for d in "$ROOT" "$PARENT"; do
 done
 # Every installed deployment records its own paths and port here. Whatever the defaults, a new install must not equal or nest
 # with another recorded deployment (it would rewrite that one's env, release and socket), nor reuse its port.
-DEPLOY_D=/etc/tiy/deployments.d
+DEPLOY_D="$TIY_DEPLOY_D"
 tiy_check_overlap "$DEPLOY_D" "$PROJECT" || die "this deployment overlaps another installed one (see above). Nothing was changed. Choose other TIY_ROOT, TIY_BACKUP_PARENT or TIY_PORT values."
 [ -n "$logins" ] || die "give --allowed-logins (comma-separated tailnet logins allowed to sign in)."
 # An empty parsed list would switch the app's identity check off, so it is refused, as is any entry that is not name@domain.
@@ -180,14 +180,21 @@ say "tailnet address $ts_ip4${ts_ip6:+ and $ts_ip6}; the app will answer on $ori
 
 # The port check happens now, before anything is changed, and again just before publishing.
 serve_now="$(mktemp)"; before_pub="$(mktemp)"
-created=0 publish_done=0   # created=1 only when THIS run added the mapping on $PORT (state was "free"); only then may it be rolled back
-# Removes only the mapping this run created, then compares the serve config with the snapshot taken just before publishing.
-# A mapping that existed before this run is never touched.
+created=0 publish_done=0   # created=1 only after our serve command succeeded AND the read-back showed exactly our mapping (host:port, "/" handler, our socket)
+manual_off() { say "To remove it yourself, first look: tailscale serve status. If port $PORT is ours (host $pubkey, path /, proxy unix:$SOCKET), run: tailscale serve --https=$PORT off (this removes only that one port's mapping; never use 'tailscale serve reset')."; }
+# Removes only the mapping this run created, and only if a fresh read still shows exactly that mapping. When ownership is
+# uncertain it leaves everything alone and prints what to do. A mapping that existed before this run is never touched.
 rollback_publish() {
-  [ "$created" = 1 ] || { say "the mapping on port $PORT existed before this run, so it is left exactly as it was"; return 0; }
+  [ "$created" = 1 ] || { say "this run did not confirm creating a mapping on port $PORT, so nothing is removed (a mapping already there is left exactly as it was)"; return 0; }
   created=0
+  if ! { tailscale serve status --json >"$serve_now" 2>/dev/null && tiy_serve_json_ok "$serve_now"; }; then
+    say "WARNING: could not re-read the serve config, so ownership of port $PORT is uncertain and it is left in place."; manual_off; return 0
+  fi
+  if [ "$(tiy_port_state "$serve_now" "$PORT" "$SOCKET" "$pubkey")" != ours ]; then
+    say "WARNING: port $PORT no longer matches exactly our mapping (another change happened, or it is not ours). Left in place."; manual_off; return 0
+  fi
   say "ROLLBACK: removing only the mapping this run created on port $PORT"
-  tailscale serve --https="$PORT" off || say "WARNING: 'tailscale serve --https=$PORT off' failed. Run it yourself now."
+  tailscale serve --https="$PORT" off || { say "WARNING: 'tailscale serve --https=$PORT off' failed."; manual_off; }
   if tailscale serve status --json >"$serve_now" 2>/dev/null && tiy_serve_equal "$before_pub" "$serve_now"; then say "the serve config is identical to the snapshot taken before publishing"
   else say "WARNING: the serve config differs from the snapshot taken before publishing, or could not be read. Check: tailscale serve status"; fi
 }
@@ -211,7 +218,7 @@ pubkey="${origin#https://}"   # host:port, the key Tailscale uses for the Web ma
 state="$(tiy_port_state "$serve_now" "$PORT" "$SOCKET" "$pubkey")"
 say "tailscale port $PORT: $state"
 [ "$state" != conflict ] || die "tailscale already uses port $PORT for something else. Nothing was changed. Choose another port with TIY_PORT, or look with: tailscale serve status"
-for p in "$TIY_PROD_PORT" "$TIY_STAGING_PORT"; do
+for p in $(tiy_ports "$DEPLOY_D"); do   # archive ports only: another app's port is none of our business
   [ "$p" = "$PORT" ] && continue
   [ "$(tiy_funnel_state "$serve_now" "$p")" = off ] || die "Funnel is on for port $p. Turn it off first: tailscale funnel --https=$p off"
 done
@@ -426,8 +433,8 @@ fi
 
 # ---------------------------------------------------------------- 8. publish
 step "8. Publish on the tailnet, port $PORT only (last step that changes state and can fail)"
-fail_published() { # MSG: undo what this run published (only that), then stop
-  rollback_publish; die "$* The mapping created by this run was rolled back; mappings that existed before were not touched."
+fail_published() { # MSG: undo what this run published if it provably is ours (only that), then stop
+  rollback_publish; die "$* Only a mapping this run provably created was removed (see above); anything else was left as it was."
 }
 current_serve
 cp "$serve_now" "$before_pub"
@@ -437,7 +444,12 @@ case "$state" in
   ours) say "already published: $origin (it existed before this run, so a failure below will leave it in place)" ;;
   free)
     # --bg adds this one mapping. No reset, no replacement of any other mapping, and never funnel.
-    if [ "$dry" = 1 ]; then say "DRY-RUN would run: tailscale serve --bg --https=$PORT unix:$SOCKET"; else created=1; tailscale serve --bg --https="$PORT" "unix:$SOCKET" || fail_published "tailscale serve failed."; fi ;;
+    if [ "$dry" = 1 ]; then say "DRY-RUN would run: tailscale serve --bg --https=$PORT unix:$SOCKET"; else
+      tailscale serve --bg --https="$PORT" "unix:$SOCKET" || { manual_off; fail_published "tailscale serve failed, so ownership of port $PORT is uncertain and it was not touched."; }
+      # Ownership is confirmed only by a read-back that shows exactly our host:port, "/" route and socket.
+      if current_serve && [ "$(tiy_port_state "$serve_now" "$PORT" "$SOCKET" "$pubkey")" = ours ]; then created=1
+      else manual_off; fail_published "tailscale serve returned success but the read-back does not show exactly our mapping on port $PORT."; fi
+    fi ;;
 esac
 if [ "$dry" = 0 ]; then
   # Read it back: exactly our one mapping on this port, nothing else changed, and Funnel off.

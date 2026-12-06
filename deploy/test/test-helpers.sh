@@ -28,9 +28,10 @@ t "good"             0 tiy_validate_logins "a@example.com"
 t "github style"     0 tiy_validate_logins "a@github"
 eq "normalized"      "$(tiy_validate_logins ' A@Example.com, b@example.com  a@example.com,')" "a@example.com,b@example.com"
 
+TMPD0="$(mktemp -d)"   # an empty records directory
 # --- effective ports (finding 7)
-tiy_configure staging >/dev/null; eq "ports default staging" "$(tiy_ports)" "8450 8451"
-eq "ports override" "$(TIY_PORT=9000 bash -c '. "$0"; tiy_configure production; tiy_ports' "$DEPLOY/lib.sh")" "8450 8451 9000"
+tiy_configure staging >/dev/null; mkdir -p "$TMPD0"; eq "ports: staging with no records is only its own" "$(tiy_ports "$TMPD0")" "8451"
+eq "ports override" "$(TIY_PORT=9000 bash -c '. "$0"; tiy_configure production; tiy_ports "$1"' "$DEPLOY/lib.sh" "$TMPD0")" "9000"
 t "port non-numeric" 1 bash -c '. "$0"; TIY_PORT=80a tiy_configure production' "$DEPLOY/lib.sh"
 t "port too low"     1 bash -c '. "$0"; TIY_PORT=80 tiy_configure production' "$DEPLOY/lib.sh"
 
@@ -130,8 +131,9 @@ eq "record port" "$(tiy_record_get "$tmp/dd/this-is-you" port)" 9000
 eq "record root" "$(tiy_record_get "$tmp/dd/this-is-you" root)" /srv/x-prod
 eq "nft lines from records" "$(tiy_nft_lines "$tmp/dd")" "1001 9000"
 eq "nft only production on custom port" "$(tiy_nft_lines "$tmp/dd" | tiy_nft_render 100.64.0.1 "" | grep -c '8451')" 0
+# legacy "UID PORT" records are no longer parsed (they carry no paths)
 printf '1001 8450\n' >"$tmp/dd/legacy"
-eq "legacy record read" "$(tiy_nft_lines "$tmp/dd" | sort | tr '\n' ' ')" "1001 8450 1001 9000 "
+eq "legacy record ignored by the parser" "$(tiy_nft_lines "$tmp/dd" | sort | tr '\n' ' ')" "1001 9000 "
 
 # --- overlap with ANY recorded deployment, with custom roots (round three)
 ov() { # MODE NAME ENV... : tiy_configure then tiy_check_overlap against $tmp/dd
@@ -148,8 +150,26 @@ t "overlap: same port"                        1 ov staging this-is-you-staging T
 t "overlap: disjoint root, parent and port"   0 ov staging this-is-you-staging TIY_ROOT=/srv/x-stg TIY_BACKUP_PARENT=/mnt/s TIY_PORT=9100
 t "overlap: own earlier record is skipped"    0 ov production this-is-you TIY_ROOT=/srv/x-prod TIY_BACKUP_PARENT=/mnt/x-prod TIY_PORT=9000
 printf "1001 9100\n" >"$tmp/dd/old"
-t "overlap: legacy record, same port"         1 ov staging this-is-you-staging TIY_ROOT=/srv/x-stg TIY_BACKUP_PARENT=/mnt/s TIY_PORT=9100
+t "overlap: legacy record refused even on another port" 1 ov staging this-is-you-staging TIY_ROOT=/srv/x-stg TIY_BACKUP_PARENT=/mnt/s TIY_PORT=9100
+eq "overlap: legacy message names file and example" "$(ov staging this-is-you-staging TIY_ROOT=/srv/x-stg TIY_BACKUP_PARENT=/mnt/s TIY_PORT=9100 2>&1 | grep -c "$tmp/dd/old\|cat $tmp/dd/old\|socket=/srv/this-is-you/run/app.sock")" 3
+printf 'uid=1001\nport=9100\n' >"$tmp/dd/old"
+t "overlap: partial record refused"           1 ov staging this-is-you-staging TIY_ROOT=/srv/x-stg TIY_BACKUP_PARENT=/mnt/s TIY_PORT=9200
 rm -f "$tmp/dd/old"
+
+# --- one archive-port set for the firewall, readiness and isolation (staging on 8451 while another app serves 8450)
+mkdir -p "$tmp/dd2"
+( . "$DEPLOY/lib.sh"; tiy_configure staging; tiy_record_render 1001 >"$tmp/dd2/this-is-you-staging" )
+eq "ports: staging 8451, unrecorded 8450 excluded" "$(tiy_ports "$tmp/dd2")" "8451"
+eq "ports: matches the nft renderer" "$(tiy_nft_lines "$tmp/dd2" | tiy_nft_render 100.64.0.1 "" | grep -c 'tcp dport { 8451 }')" 1
+eq "ports: 8450 never in the nft rule" "$(tiy_nft_lines "$tmp/dd2" | tiy_nft_render 100.64.0.1 "" | grep -c 8450)" 0
+( . "$DEPLOY/lib.sh"; TIY_ROOT=/srv/x-prod TIY_BACKUP_PARENT=/mnt/x-prod TIY_PORT=9000 tiy_configure production; tiy_record_render 1001 >"$tmp/dd2/this-is-you" )
+eq "ports: both recorded deployments" "$(tiy_ports "$tmp/dd2")" "9000 8451"
+eq "ports: current install added when not yet recorded" "$(TIY_PORT=9300 TIY_ROOT=/srv/y TIY_BACKUP_PARENT=/mnt/y bash -c '. "$0"; tiy_configure production; tiy_ports "$1"' "$DEPLOY/lib.sh" "$tmp/dd2")" "9000 8451 9300"
+# the isolation script asserts only the ports it is given, none by default
+iso() { TIY_TS_IP=127.0.0.1 TIY_PORTS="$1" bash "$DEPLOY/check-isolation.sh" /nonexistent/root /nonexistent/drive 2>&1; }
+eq "isolation: asserts only given ports" "$(iso "8451" | grep -c 'connect to 127.0.0.1:\(8451\)$')" 1
+eq "isolation: unrecorded 8450 not asserted" "$(iso "8451" | grep -c '127.0.0.1:8450')" 0
+eq "isolation: no ports given, none asserted" "$(iso "" | grep -c '127.0.0.1:84')" 0
 
 # --- serve equality (rollback comparison)
 printf '{"TCP":{"443":{"HTTPS":true}}}' >"$tmp/a.json"; printf '{ "TCP": {"443": {"HTTPS": true}} }' >"$tmp/b.json"
@@ -161,10 +181,13 @@ mkdir -p "$tmp/bin"
 cat >"$tmp/bin/curl" <<'FAKE'
 #!/bin/bash
 # FAKE_CODE, FAKE_BODY, FAKE_EXIT control the answer; -o FILE receives the body, -w prints the code.
-out=""; while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; esac; shift; done
-[ -n "$out" ] && [ "$out" != /dev/null ] && printf '%s' "${FAKE_BODY:-}" >"$out"
-[ "${FAKE_EXIT:-0}" = 0 ] && printf '%s' "${FAKE_CODE:-200}"
-exit "${FAKE_EXIT:-0}"
+# A call with --unix-socket answers from FAKE_SOCK_CODE, FAKE_SOCK_BODY, FAKE_SOCK_EXIT. Every call's arguments go to FAKE_LOG.
+out=""; sock=0; [ -z "${FAKE_LOG:-}" ] || echo "$*" >>"$FAKE_LOG"
+while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; --unix-socket) sock=1 ;; esac; shift; done
+if [ "$sock" = 1 ]; then c="${FAKE_SOCK_CODE:-200}"; b="${FAKE_SOCK_BODY:-}"; e="${FAKE_SOCK_EXIT:-0}"; else c="${FAKE_CODE:-200}"; b="${FAKE_BODY:-}"; e="${FAKE_EXIT:-0}"; fi
+[ -n "$out" ] && [ "$out" != /dev/null ] && printf '%s' "$b" >"$out"
+[ "$e" = 0 ] && printf '%s' "$c"
+exit "$e"
 FAKE
 chmod +x "$tmp/bin/curl"
 GOOD='{"status":"ok","max_upload_bytes":1000,"passphrase_set":false,"connectors_enabled":false}'
@@ -181,6 +204,24 @@ t "status 403 is refused"            1 fc 403 "$GOOD" 0 tiy_status_probe https:/
 t "status 200 wrong JSON is refused" 1 fc 200 '{"status":"nope"}' 0 tiy_status_probe https://h:8450 "$tmp/s"
 t "status 200 HTML is refused"       1 fc 200 '<html></html>' 0 tiy_status_probe https://h:8450 "$tmp/s"
 t "status curl failure is refused"   1 fc 200 "$GOOD" 7 tiy_status_probe https://h:8450 "$tmp/s"
+
+# --- post-publish status verdict: expected identity denial needs a healthy local socket check (finding 2)
+vd() { # URLCODE URLBODY SOCKCODE SOCKBODY: prints the verdict word
+  PATH="$tmp/bin:$PATH" FAKE_CODE="$1" FAKE_BODY="$2" FAKE_SOCK_CODE="$3" FAKE_SOCK_BODY="$4" tiy_status_verdict https://h:8450 /s/app.sock "$tmp/v" | cut -d' ' -f1
+}
+eq "verdict: 200 good is PASS"                       "$(vd 200 "$GOOD" 200 "$GOOD")" PASS
+eq "verdict: 403 plus healthy socket is PENDING"     "$(vd 403 x 200 "$GOOD")" PENDING
+eq "verdict: 403 plus socket 502 is FAIL"            "$(vd 403 x 502 "$GOOD")" FAIL
+eq "verdict: 403 plus socket malformed 200 is FAIL"  "$(vd 403 x 200 '{"status":"nope"}')" FAIL
+eq "verdict: 403 plus socket 403 is FAIL"            "$(vd 403 x 403 "$GOOD")" FAIL
+eq "verdict: 502 is FAIL even with healthy socket"   "$(vd 502 x 200 "$GOOD")" FAIL
+eq "verdict: 200 wrong shape is FAIL"                "$(vd 200 '{"status":"nope"}' 200 "$GOOD")" FAIL
+eq "verdict: 200 HTML is FAIL"                       "$(vd 200 '<html></html>' 200 "$GOOD")" FAIL
+eq "verdict: no answer is FAIL"                      "$(PATH="$tmp/bin:$PATH" FAKE_EXIT=7 FAKE_SOCK_CODE=200 FAKE_SOCK_BODY="$GOOD" tiy_status_verdict https://h:8450 /s/app.sock "$tmp/v" | cut -d' ' -f1)" FAIL
+eq "verdict: socket curl failure is FAIL"            "$(PATH="$tmp/bin:$PATH" FAKE_CODE=403 FAKE_SOCK_EXIT=7 tiy_status_verdict https://h:8450 /s/app.sock "$tmp/v" | cut -d' ' -f1)" FAIL
+rm -f "$tmp/curl.log"; vd 403 x 200 "$GOOD" >/dev/null; FAKE_LOG="$tmp/curl.log" PATH="$tmp/bin:$PATH" FAKE_CODE=403 FAKE_SOCK_BODY="$GOOD" tiy_status_verdict https://h:8450 /s/app.sock "$tmp/v" >/dev/null
+eq "local check: Host localhost via the socket" "$(grep -c -- '--unix-socket /s/app.sock.*Host: localhost.*http://app/api/status' "$tmp/curl.log")" 1
+eq "local check: never sends X-Forwarded-Host" "$(grep -c 'X-Forwarded-Host' "$tmp/curl.log")" 0
 
 echo "test-helpers: $pass passed, $fail failed"
 [ "$fail" = 0 ]

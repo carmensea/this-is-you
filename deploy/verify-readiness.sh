@@ -31,13 +31,14 @@ want_pre=0; want_post=0
 if [ "$dry" = 1 ]; then
   cat <<LIST
 DRY RUN: would check ($mode, root $ROOT, port $PORT):
- a. development account isolation: files, socket, docker, sudo, groups, tailnet port, tailscale operator (check-isolation.sh as $agent_user)
+ a. development account isolation: files, socket, docker, sudo, groups, tailnet port, tailscale operator (check-isolation.sh as $agent_user; ports asserted unreachable: only those recorded for archive deployments: $PORTS)
  b. containers app and reader: NetworkMode none, read-only rootfs, cap_drop ALL, no-new-privileges, no published ports, not privileged
  c. outbound denial from inside each container: TCP 1.1.1.1:443, DNS, UDP, abstract and unix tricks, only the lo interface
  d. tailscale: port $PORT mapped to $SOCKET (HTTPS, expected host, no foreground mapping), funnel off, prior mappings unchanged versus $SERVE_BEFORE
  e. inbound: no new non-loopback listeners versus $SS_BEFORE, host LAN addresses refuse port $PORT
  f. app: direct socket probes shaped like tailscaled (Host localhost, X-Forwarded-Host/Proto, login): GET / 200 HTML, signed-out 401; missing/wrong X-Forwarded-Host, wrong Host, disallowed login 403.
-    Then a real probe through the published https URL as root (/ 200 HTML, /api/documents 401): PASS only if both match, PENDING-OWNER (browser check) if it cannot run or gets 403
+    Then a real probe through the published https URL as root (/ 200 HTML, /api/documents 401): PASS only if both match, PENDING-OWNER (browser check) if it cannot run or gets 403.
+    /api/status over the URL: 200 with the expected JSON is PASS; 403 (this host's identity not on the allowlist) is accepted only with a 200 local socket health check (Host localhost, no X-Forwarded-Host) and leaves the browser sign-in check PENDING-OWNER; 502, no answer or a malformed 200 FAIL
  h. owner-only steps (ACL deny tests, an unapproved device) are listed as PENDING-OWNER, never PASS
  (stage: $stage. pre = a b c (b includes the effective mounts and the project container inventory), post = a-HTTP d e f g h)
  g. no Cloudflare tunnel, no extra tailscale or proxy container
@@ -280,8 +281,13 @@ else
     bad "real end-to-end through $origin: GET / gave $rc1 (wanted 200 HTML), /api/documents gave $rc2 (wanted 401)"
   fi
 fi
-if tcode="$(tiy_status_probe "$origin" "$tmp/status.json")"; then ok "the tailnet URL answers /api/status (the exempt route) from this host with 200 and the expected JSON"
-else bad "the tailnet URL did not give a valid /api/status from this host (HTTP ${tcode:-none}; wanted 200 with status ok)"; fi
+sv="$(tiy_status_verdict "$origin" "$SOCKET" "$tmp/status.json")"; src=$?
+case "$sv" in
+  PASS*) ok "the tailnet URL answers /api/status (the exempt route) from this host: ${sv#PASS }" ;;
+  PENDING*) ok "local socket health check: GET /api/status as root with Host localhost and no X-Forwarded-Host gave 200 with the expected JSON"
+    pend "identity denial expected over serve (this host's tailnet identity is not on the login allowlist). In a browser or phone signed in to an approved tailnet identity, open $origin/ and expect the sign-in page, not 'Forbidden'." ;;
+  *) bad "/api/status: ${sv#FAIL } (exit $src)" ;;
+esac
 
 section "g. No tunnels"
 pgrep -x cloudflared >/dev/null && bad "a cloudflared process is running" || ok "no cloudflared process"

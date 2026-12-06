@@ -3,11 +3,13 @@
 # It only looks. It changes nothing, and prints FAIL for anything that account could reach.
 #   sudo -u agent deploy/check-isolation.sh [ROOT] [BACKUP_DRIVE]
 # It works on its own, before or after the deployment exists. It also checks the staging root beside ROOT, the app's
-# unix socket, and the app's tailnet ports (8450 production, 8451 staging). Output holds no record data.
+# unix socket, and the app's tailnet ports, given in TIY_PORTS (space separated; the installer derives them from the
+# recorded archive deployments). Without TIY_PORTS no port is asserted, since an unrecorded port may belong to another app.
+# Output holds no record data.
 ROOT="${1:-/srv/this-is-you}"
 BACKUPS="${2:-/mnt/this-is-you/backup-drive}"
 STAGING="${TIY_STAGING_ROOT:-${ROOT}-staging}"
-PORTS="${TIY_PORTS:-8450 8451}"
+PORTS="${TIY_PORTS:-}"
 failed=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1"; failed=1; }
@@ -55,6 +57,7 @@ if [ -n "$ts_ip" ]; then
 else
   echo "NOTE no tailscale address found, so the tailnet port check was skipped."
 fi
+[ -n "$PORTS" ] || echo "NOTE no TIY_PORTS given, so no tailnet port was asserted unreachable."
 
 # Can this account change what tailscale publishes? Read only: it looks at who the operator is. It changes nothing.
 if command -v tailscale >/dev/null 2>&1; then

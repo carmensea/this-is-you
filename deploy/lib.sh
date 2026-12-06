@@ -77,15 +77,15 @@ tiy_configure() {
   if [ "$MODE" = staging ] && [ "$PORT" = "$TIY_PROD_PORT" ]; then echo "staging must not use the production port" >&2; return 1; fi
 }
 
-# Prints every port this deployment family uses, space separated and without repeats: the two defaults plus the
-# effective PORT (they differ only when TIY_PORT overrides). The firewall, the isolation checks and the readiness
-# checks all use this one list, so a changed port is covered everywhere. Needs tiy_configure first.
+TIY_DEPLOY_D=/etc/tiy/deployments.d
+
+# Prints the archive ports, space separated and without repeats: every port recorded by an installed archive deployment
+# in DIR (default /etc/tiy/deployments.d) plus the effective PORT of this one. The firewall renderer, the isolation checks
+# and the readiness checks all use this one derivation, so a port that no archive deployment recorded (say another app on
+# 8450 while staging uses 8451) is never blocked, never asserted unreachable. Needs tiy_configure first.
+# usage: tiy_ports [DIR]
 tiy_ports() {
-  local out="" p
-  for p in "$TIY_PROD_PORT" "$TIY_STAGING_PORT" "$PORT"; do
-    case " $out " in *" $p "*) ;; *) out="${out:+$out }$p" ;; esac
-  done
-  printf '%s\n' "$out"
+  { tiy_nft_lines "${1:-$TIY_DEPLOY_D}"; echo "0 $PORT"; } | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && !seen[$2]++ { out = out (out == "" ? "" : " ") $2 } END { print out }'
 }
 
 # Splits an allowlist on commas and whitespace, requires at least one entry, and requires every entry to look like
@@ -225,20 +225,18 @@ tiy_record_render() {
   printf 'uid=%s\nport=%s\nroot=%s\ndata=%s\nrun=%s\nsocket=%s\nparent=%s\n' "$1" "$PORT" "$ROOT" "$DATA" "$RUN" "$SOCKET" "$PARENT"
 }
 
-# tiy_record_get FILE KEY: prints the value of KEY. Reads the legacy two-number form "UID PORT" too.
+# tiy_record_get FILE KEY: prints the value of KEY from a key=value record; fails if absent.
+# Legacy two-number "UID PORT" records are NOT read: they carry no paths, so nothing could be checked against them. No
+# earlier version ever installed one on a real machine, and tiy_check_overlap refuses them with rewrite instructions.
 tiy_record_get() {
-  local line k v
+  local line
   while IFS= read -r line; do
-    case "$line" in
-      *=*) k="${line%%=*}"; v="${line#*=}"; [ "$k" = "$2" ] && { printf '%s\n' "$v"; return 0; } ;;
-      *[!0-9\ ]*|"") ;;
-      *) read -r k v <<<"$line"; [ "$2" = uid ] && { printf '%s\n' "$k"; return 0; }; [ "$2" = port ] && { printf '%s\n' "$v"; return 0; } ;;
-    esac
+    case "$line" in "$2="*) printf '%s\n' "${line#*=}"; return 0 ;; esac
   done <"$1"
   return 1
 }
 
-# tiy_nft_lines DIR: prints "UID PORT" for every record in DIR.
+# tiy_nft_lines DIR: prints "UID PORT" for every record in DIR that has both.
 tiy_nft_lines() {
   local f u p
   for f in "$1"/*; do
@@ -251,18 +249,28 @@ tiy_nft_lines() {
 # tiy_check_overlap DIR NAME: compares this deployment (ROOT, DATA, RUN, SOCKET, PARENT, PORT after tiy_configure) with every
 # OTHER record in DIR (the file called NAME is this deployment's own earlier record and is skipped). Refuses, printing
 # each clash, when a root or backup parent equals or nests with the other's root or backup parent, the socket is the same,
-# or the port is the same. Records without paths (legacy) are compared on port only.
+# or the port is the same. Fails closed: a record without every key (a legacy "UID PORT" file, or a damaged one) cannot be
+# compared, so it is refused with the file name and an explicit rewrite example. Nothing is guessed.
 tiy_check_overlap() {
-  local dir="$1" name="$2" f o bad=0 mine other op
+  local dir="$1" name="$2" f o bad=0 mine other op k v missing
   for f in "$dir"/*; do
     [ -f "$f" ] && [ "$(basename "$f")" != "$name" ] || continue
     o="$(basename "$f")"
-    op="$(tiy_record_get "$f" port 2>/dev/null)" || op=""
-    [ -z "$op" ] || [ "$op" != "$PORT" ] || { echo "port $PORT is already recorded for deployment $o" >&2; bad=1; }
-    [ "$(tiy_record_get "$f" socket 2>/dev/null)" != "$SOCKET" ] || { echo "socket $SOCKET is already used by deployment $o" >&2; bad=1; }
+    missing=""
+    for k in uid port root data run socket parent; do v="$(tiy_record_get "$f" "$k" 2>/dev/null)" && [ -n "$v" ] || missing="$missing $k"; done
+    if [ -n "$missing" ]; then
+      echo "deployment record $f lacks:$missing (an old 'UID PORT' record has no paths, so overlap cannot be checked)." >&2
+      echo "  Inspect it with: cat $f" >&2
+      echo "  Then rewrite it by hand with the real paths of that deployment, one key=value per line, for example:" >&2
+      printf '    uid=1001\n    port=8450\n    root=/srv/this-is-you\n    data=/srv/this-is-you/data\n    run=/srv/this-is-you/run\n    socket=/srv/this-is-you/run/app.sock\n    parent=/mnt/this-is-you\n' >&2
+      bad=1; continue
+    fi
+    op="$(tiy_record_get "$f" port)"
+    [ "$op" != "$PORT" ] || { echo "port $PORT is already recorded for deployment $o" >&2; bad=1; }
+    [ "$(tiy_record_get "$f" socket)" != "$SOCKET" ] || { echo "socket $SOCKET is already used by deployment $o" >&2; bad=1; }
     for mine in "$ROOT" "$DATA" "$RUN" "$PARENT"; do
       for other in root data run parent; do
-        other="$(tiy_record_get "$f" "$other" 2>/dev/null)" || continue
+        other="$(tiy_record_get "$f" "$other")"
         tiy_disjoint "$mine" "$other" || { echo "$mine overlaps $other, recorded for deployment $o" >&2; bad=1; }
       done
     done
@@ -285,13 +293,9 @@ tiy_real_code() {
   curl -s --max-time 8 --resolve "$2:$3:$4" -o "$6" -w '%{http_code}' "$1$5" 2>/dev/null
 }
 
-# tiy_status_probe ORIGIN OUTFILE: GET /api/status. Succeeds only for curl success, HTTP 200 and the expected JSON shape
-# (status "ok", a boolean passphrase_set, an integer max_upload_bytes). Prints the HTTP code. 502 or anything else fails.
-tiy_status_probe() {
-  local code rc
-  code="$(curl -sk --max-time 8 -o "$2" -w '%{http_code}' "$1/api/status" 2>/dev/null)"; rc=$?
-  printf '%s\n' "${code:-000}"
-  [ "$rc" = 0 ] && [ "$code" = 200 ] || return 1
+# tiy_status_shape FILE: succeeds when FILE holds the expected /api/status JSON (status "ok", a boolean passphrase_set,
+# an integer max_upload_bytes).
+tiy_status_shape() {
   python3 -I -c '
 import json, sys
 try:
@@ -300,5 +304,39 @@ except (OSError, ValueError):
     sys.exit(1)
 ok = (isinstance(d, dict) and d.get("status") == "ok" and isinstance(d.get("passphrase_set"), bool)
       and isinstance(d.get("max_upload_bytes"), int) and not isinstance(d.get("max_upload_bytes"), bool))
-sys.exit(0 if ok else 1)' "$2"
+sys.exit(0 if ok else 1)' "$1"
+}
+
+# tiy_status_probe ORIGIN OUTFILE: GET /api/status over the URL. Succeeds only for curl success, HTTP 200 and the expected
+# JSON shape. Prints the HTTP code. 502 or anything else fails.
+tiy_status_probe() {
+  local code rc
+  code="$(curl -sk --max-time 8 -o "$2" -w '%{http_code}' "$1/api/status" 2>/dev/null)"; rc=$?
+  printf '%s\n' "${code:-000}"
+  [ "$rc" = 0 ] && [ "$code" = 200 ] || return 1
+  tiy_status_shape "$2"
+}
+
+# tiy_socket_status SOCKET OUTFILE: the local health check, as root, straight at the app's unix socket with Host: localhost
+# and no X-Forwarded-Host (the exempt health-check shape). Succeeds only for HTTP 200 and the expected JSON.
+tiy_socket_status() {
+  local code rc
+  code="$(curl -s --max-time 8 -o "$2" -w '%{http_code}' --unix-socket "$1" -H "Host: localhost" http://app/api/status 2>/dev/null)"; rc=$?
+  [ "$rc" = 0 ] && [ "$code" = 200 ] && tiy_status_shape "$2"
+}
+
+# tiy_status_verdict ORIGIN SOCKET OUTFILE: the post-publish /api/status decision. Prints one word and a reason.
+#   PASS     the URL answered 200 with the expected JSON.
+#   PENDING  the URL answered 403 (this host's own tailnet identity is not on the login allowlist, which is the app working
+#            as designed) AND the local socket health check succeeded: the browser or phone sign-in check is the owner's.
+#   FAIL     anything else: 502, no answer, a malformed or unexpected 200, or a 403 without a healthy local socket.
+# Returns 0 for PASS and PENDING, 1 for FAIL.
+tiy_status_verdict() {
+  local code
+  if code="$(tiy_status_probe "$1" "$3")"; then echo "PASS the URL gave 200 with the expected JSON"; return 0; fi
+  if [ "$code" = 403 ]; then
+    if tiy_socket_status "$2" "$3"; then echo "PENDING the URL gave 403 (identity denial expected: this host's tailnet identity is not on the allowlist) and the local socket health check gave 200 with the expected JSON"; return 0; fi
+    echo "FAIL the URL gave 403 and the local socket health check did not give 200 with the expected JSON"; return 1
+  fi
+  echo "FAIL the URL gave HTTP ${code:-none} or a malformed body (wanted 200 with status ok, or an expected 403 plus a healthy local socket)"; return 1
 }
