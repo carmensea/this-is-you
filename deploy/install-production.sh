@@ -142,6 +142,10 @@ for d in "$ROOT" "$PARENT"; do
   printf '%s\n' "$problems" | head -n 3 >&2
   say "NOTE dry run as a normal user: a real run would REFUSE $d (untrusted ancestor, first few problems above)."
 done
+# Every installed deployment records its own paths and port here. Whatever the defaults, a new install must not equal or nest
+# with another recorded deployment (it would rewrite that one's env, release and socket), nor reuse its port.
+DEPLOY_D=/etc/tiy/deployments.d
+tiy_check_overlap "$DEPLOY_D" "$PROJECT" || die "this deployment overlaps another installed one (see above). Nothing was changed. Choose other TIY_ROOT, TIY_BACKUP_PARENT or TIY_PORT values."
 [ -n "$logins" ] || die "give --allowed-logins (comma-separated tailnet logins allowed to sign in)."
 # An empty parsed list would switch the app's identity check off, so it is refused, as is any entry that is not name@domain.
 logins="$(tiy_validate_logins "$logins")" || die "--allowed-logins must be one or more logins like name@example.com, separated by commas."
@@ -175,8 +179,22 @@ case "$origin" in https://*:"$PORT") ;; *) die "origin must be https://HOST:$POR
 say "tailnet address $ts_ip4${ts_ip6:+ and $ts_ip6}; the app will answer on $origin"
 
 # The port check happens now, before anything is changed, and again just before publishing.
-serve_now="$(mktemp)"
-cleanup() { rm -f "$serve_now"; if [ -n "$staged" ]; then rm -rf "$staged"; fi; }
+serve_now="$(mktemp)"; before_pub="$(mktemp)"
+created=0 publish_done=0   # created=1 only when THIS run added the mapping on $PORT (state was "free"); only then may it be rolled back
+# Removes only the mapping this run created, then compares the serve config with the snapshot taken just before publishing.
+# A mapping that existed before this run is never touched.
+rollback_publish() {
+  [ "$created" = 1 ] || { say "the mapping on port $PORT existed before this run, so it is left exactly as it was"; return 0; }
+  created=0
+  say "ROLLBACK: removing only the mapping this run created on port $PORT"
+  tailscale serve --https="$PORT" off || say "WARNING: 'tailscale serve --https=$PORT off' failed. Run it yourself now."
+  if tailscale serve status --json >"$serve_now" 2>/dev/null && tiy_serve_equal "$before_pub" "$serve_now"; then say "the serve config is identical to the snapshot taken before publishing"
+  else say "WARNING: the serve config differs from the snapshot taken before publishing, or could not be read. Check: tailscale serve status"; fi
+}
+cleanup() {
+  if [ "$created" = 1 ] && [ "$publish_done" = 0 ]; then rollback_publish || true; fi   # any unexpected exit after publishing
+  rm -f "$serve_now" "$before_pub"; if [ -n "$staged" ]; then rm -rf "$staged"; fi
+}
 trap cleanup EXIT
 # A failed or unreadable query is never treated as an empty config: that could hide a mapping on our port.
 # Only a machine without tailscale (dry run) gets an empty one.
@@ -328,12 +346,11 @@ fi
 
 # ---------------------------------------------------------------- 7. nftables
 step "7. Firewall rule: the development account cannot connect to the app over the tailnet interface"
-# One table, rendered from every installed deployment (a file per project in /etc/tiy/deployments.d holding "UID PORT")
-# plus the default ports and this run's, so installing one deployment never removes the other's rule. The file is applied
+# One table, rendered from every installed deployment (a record per project in /etc/tiy/deployments.d) plus this run's,
+# so installing one deployment never removes the other's rule and never blocks a port no archive deployment owns. The file is applied
 # by a single nft -f, which is one atomic transaction (the old table is replaced, never absent in between).
-DEPLOY_D=/etc/tiy/deployments.d
-nft_content() {
-  { cat "$DEPLOY_D"/* 2>/dev/null || true; echo "$agent_uid $PORT"; } | tiy_nft_render "$ts_ip4" "$ts_ip6" "$agent_uid"
+nft_content() { # only ports recorded by installed archive deployments, plus this one
+  { tiy_nft_lines "$DEPLOY_D"; echo "$agent_uid $PORT"; } | tiy_nft_render "$ts_ip4" "$ts_ip6"
 }
 unit_nft() {
   cat <<UNIT
@@ -354,7 +371,7 @@ WantedBy=multi-user.target
 UNIT
 }
 run install -d -m 0755 -o root -g root /etc/tiy "$DEPLOY_D"
-echo "$agent_uid $PORT" | write_file "$DEPLOY_D/$PROJECT" 0644 root:root
+tiy_record_render "$agent_uid" | write_file "$DEPLOY_D/$PROJECT" 0644 root:root
 nft_content | write_file "$NFT_FILE" 0644 root:root
 unit_nft | write_file "/etc/systemd/system/$NFT_UNIT" 0644 root:root
 if [ "$dry" = 1 ]; then say "DRY-RUN would run: nft -c -f $NFT_FILE (syntax check), systemctl daemon-reload, systemctl enable $NFT_UNIT, systemctl reload-or-restart $NFT_UNIT"; else
@@ -364,45 +381,8 @@ if [ "$dry" = 1 ]; then say "DRY-RUN would run: nft -c -f $NFT_FILE (syntax chec
   systemctl reload-or-restart "$NFT_UNIT"
 fi
 
-# ---------------------------------------------------------------- 7b. local checks, BEFORE anything is published
-step "7b. Local isolation checks before publishing (agent account, containers, outbound denial)"
-report="$REPORTS/readiness-$(date -u +%Y%m%dT%H%M%SZ).txt"
-# One call, so the same environment (root, backup parent, effective port) reaches the checker in every stage.
-verify() { # STAGE: pre or post
-  env TIY_ROOT="$ROOT" TIY_PORT="$PORT" TIY_BACKUP_PARENT="$PARENT" "$HERE/verify-readiness.sh" "--$mode" --agent-user "$agent_user" --stage "$1"
-}
-if [ "$skip_verify" = 1 ]; then say "SKIPPED (--skip-verify). Publishing without the pre-publish checks; the final exit status will be non-zero."
-elif [ "$dry" = 1 ]; then say "DRY-RUN would run: $HERE/verify-readiness.sh --$mode --agent-user $agent_user --stage pre (aborts before publishing if any check fails), saving to $report"; "$HERE/verify-readiness.sh" "--$mode" --stage pre --dry-run | sed 's/^/    | /'
-else
-  if verify pre | tee "$report"; then pre_rc=0; else pre_rc=${PIPESTATUS[0]}; fi
-  chmod 0600 "$report"
-  [ "$pre_rc" = 0 ] || die "local checks FAILED (listed above as FAIL lines; report $report). Nothing was published to the tailnet. Fix them and run this again."
-fi
-
-# ---------------------------------------------------------------- 8. publish
-step "8. Publish on the tailnet, port $PORT only"
-current_serve
-state="$(tiy_port_state "$serve_now" "$PORT" "$SOCKET" "$pubkey")"
-case "$state" in
-  conflict) die "tailscale started using port $PORT while this ran. Nothing was published." ;;
-  ours) say "already published: $origin" ;;
-  free)
-    # --bg adds this one mapping. No reset, no replacement of any other mapping, and never funnel.
-    if [ "$dry" = 1 ]; then say "DRY-RUN would run: tailscale serve --bg --https=$PORT unix:$SOCKET"; else tailscale serve --bg --https="$PORT" "unix:$SOCKET"; fi ;;
-esac
-if [ "$dry" = 0 ]; then
-  # Read it back: exactly our one mapping on this port, and Funnel off.
-  current_serve
-  [ "$(tiy_port_state "$serve_now" "$PORT" "$SOCKET" "$pubkey")" = ours ] || die "after publishing, port $PORT is not mapped (HTTPS, on $pubkey, no foreground override) to exactly $SOCKET. Check: tailscale serve status"
-  say "port $PORT maps to exactly $SOCKET on $pubkey over HTTPS"
-  [ "$(tiy_funnel_state "$serve_now" "$PORT")" = off ] || die "Funnel is on for port $PORT. Run: tailscale funnel --https=$PORT off"
-  say "funnel is off for port $PORT"
-else
-  say "DRY-RUN would then read tailscale serve status again and require exactly one mapping $PORT -> $SOCKET with Funnel off"
-fi
-
-# ---------------------------------------------------------------- 9. backup timer
-step "9. Daily encrypted backup timer ($UNIT)"
+# ---------------------------------------------------------------- 7a. backup timer (before publishing)
+step "7a. Daily encrypted backup timer ($UNIT)"
 write_file "/etc/systemd/system/$UNIT.service" 0644 root:root <<UNIT
 [Unit]
 Description=This Is You ($mode): encrypted backup to the backup drive
@@ -426,22 +406,70 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 UNIT
-run systemctl daemon-reload
-if [ "$mode" = production ]; then run systemctl enable --now "$UNIT.timer"; else say "staging timer installed but not enabled. test-restore.sh makes its own backup."; fi
+run systemctl daemon-reload || die "systemctl daemon-reload failed. Nothing was published."
+if [ "$mode" = production ]; then run systemctl enable --now "$UNIT.timer" || die "could not enable the backup timer. Nothing was published."; else say "staging timer installed but not enabled. test-restore.sh makes its own backup."; fi
+
+# ---------------------------------------------------------------- 7b. local checks, BEFORE anything is published
+step "7b. Local isolation checks before publishing (agent account, containers, outbound denial)"
+report="$REPORTS/readiness-$(date -u +%Y%m%dT%H%M%SZ).txt"
+# One call, so the same environment (root, backup parent, effective port) reaches the checker in every stage.
+verify() { # STAGE: pre or post
+  env TIY_ROOT="$ROOT" TIY_PORT="$PORT" TIY_BACKUP_PARENT="$PARENT" "$HERE/verify-readiness.sh" "--$mode" --agent-user "$agent_user" --stage "$1"
+}
+if [ "$skip_verify" = 1 ]; then say "SKIPPED (--skip-verify). Publishing without the pre-publish checks; the final exit status will be non-zero."
+elif [ "$dry" = 1 ]; then say "DRY-RUN would run: $HERE/verify-readiness.sh --$mode --agent-user $agent_user --stage pre (aborts before publishing if any check fails), saving to $report"; "$HERE/verify-readiness.sh" "--$mode" --stage pre --dry-run | sed 's/^/    | /'
+else
+  if verify pre | tee "$report"; then pre_rc=0; else pre_rc=${PIPESTATUS[0]}; fi
+  chmod 0600 "$report"
+  [ "$pre_rc" = 0 ] || die "local checks FAILED (listed above as FAIL lines; report $report). Nothing was published to the tailnet. Fix them and run this again."
+fi
+
+# ---------------------------------------------------------------- 8. publish
+step "8. Publish on the tailnet, port $PORT only (last step that changes state and can fail)"
+fail_published() { # MSG: undo what this run published (only that), then stop
+  rollback_publish; die "$* The mapping created by this run was rolled back; mappings that existed before were not touched."
+}
+current_serve
+cp "$serve_now" "$before_pub"
+state="$(tiy_port_state "$serve_now" "$PORT" "$SOCKET" "$pubkey")"
+case "$state" in
+  conflict) die "tailscale started using port $PORT while this ran. Nothing was published." ;;
+  ours) say "already published: $origin (it existed before this run, so a failure below will leave it in place)" ;;
+  free)
+    # --bg adds this one mapping. No reset, no replacement of any other mapping, and never funnel.
+    if [ "$dry" = 1 ]; then say "DRY-RUN would run: tailscale serve --bg --https=$PORT unix:$SOCKET"; else created=1; tailscale serve --bg --https="$PORT" "unix:$SOCKET" || fail_published "tailscale serve failed."; fi ;;
+esac
+if [ "$dry" = 0 ]; then
+  # Read it back: exactly our one mapping on this port, nothing else changed, and Funnel off.
+  current_serve
+  cp "$serve_now" "$REPORTS/serve-after-publish.json"; cp "$before_pub" "$REPORTS/serve-before-publish.json"; chmod 0600 "$REPORTS"/serve-*-publish.json
+  [ "$(tiy_port_state "$serve_now" "$PORT" "$SOCKET" "$pubkey")" = ours ] || fail_published "after publishing, port $PORT is not mapped (HTTPS, on $pubkey, no foreground override) to exactly $SOCKET (check failed: serve read-back)."
+  say "port $PORT maps to exactly $SOCKET on $pubkey over HTTPS"
+  if [ "$state" = free ] && ! changes="$(tiy_serve_unchanged "$before_pub" "$serve_now" "$PORT")"; then fail_published "publishing changed other mappings (check failed: serve unchanged): $(echo $changes)."; fi
+  [ "$(tiy_funnel_state "$serve_now" "$PORT")" = off ] || fail_published "Funnel is on for port $PORT (check failed: funnel off)."
+  say "funnel is off for port $PORT"
+else
+  say "DRY-RUN would then read tailscale serve status again and require exactly one mapping $PORT -> $SOCKET with Funnel off, with every earlier mapping unchanged (before/after JSON saved under $REPORTS)"
+fi
 
 # ---------------------------------------------------------------- 10. verification
 step "10. Verification after publishing (mapping, listeners, the app's own probes)"
 exit_code=0
-if [ "$skip_verify" = 1 ]; then say "skipped (--skip-verify)"; exit_code=4
-elif [ "$dry" = 1 ]; then say "DRY-RUN would run: $HERE/verify-readiness.sh --$mode --agent-user $agent_user --stage post, appending to $report, and exit non-zero if any check fails"; "$HERE/verify-readiness.sh" "--$mode" --stage post --dry-run | sed 's/^/    | /'
+if [ "$skip_verify" = 1 ]; then say "skipped (--skip-verify)"; exit_code=4; publish_done=1
+elif [ "$dry" = 1 ]; then say "DRY-RUN would run: $HERE/verify-readiness.sh --$mode --agent-user $agent_user --stage post, appending to $report. If it fails, roll back only a mapping created by this run and exit non-zero naming the failed checks."; "$HERE/verify-readiness.sh" "--$mode" --stage post --dry-run | sed 's/^/    | /'
 else
   if verify post | tee -a "$report"; then rc=0; else rc=${PIPESTATUS[0]}; fi
   chmod 0600 "$report"; say "report saved: $report"
   if [ "$rc" != 0 ]; then
     exit_code=1
     say "READINESS FAILED. These checks failed (names only):"; grep '^FAIL' "$report" | sed 's/^/  /' || true
-    say "The app IS published on the tailnet. Do not import anything until the failures are fixed. To unpublish: tailscale serve --https=$PORT off"
-  fi
+    rollback_publish
+    say "Fix the failures and run this again."
+  else publish_done=1; fi
+fi
+if [ "$dry" = 1 ]; then
+  say ""
+  say "DRY-RUN order: accounts, directories, baselines, release, env file, compose build and up, firewall record and rules, backup timer, pre-publish readiness, THEN tailscale serve, read-back, post-publish readiness (rollback of this run's own mapping on failure)."
 fi
 
 # ---------------------------------------------------------------- next steps

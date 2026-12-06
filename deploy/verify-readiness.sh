@@ -266,14 +266,12 @@ fi
 # which may not be on the allow list. So a 403 or a connection failure here cannot be told from a real fault: it is
 # PENDING-OWNER with the exact browser check, never PASS. Only a 200 HTML page plus a 401 is a PASS; other codes FAIL.
 hostname="${host%:*}"
-real_code() { # PATH OUTFILE -> prints code, sets rrc
-  curl -s --max-time 8 --resolve "$hostname:$PORT:$ts_ip" -o "$2" -w '%{http_code}' "$origin$1" 2>/dev/null; rrc=$?
-}
+real_code() { tiy_real_code "$origin" "$hostname" "$PORT" "$ts_ip" "$1" "$2"; }   # prints the code; its status is curl's
 if [ -z "$ts_ip" ] || [ -z "$hostname" ]; then
   pend "real end-to-end: no tailnet address or name here. In a browser on an approved device open $origin/ and expect the sign-in page, then a signed-out $origin/api/documents must show 401."
 else
-  rc1="$(real_code / "$tmp/real-root.html")"; r1=$rrc
-  rc2="$(real_code /api/documents "$tmp/real-api.out")"; r2=$rrc
+  rc1="$(real_code / "$tmp/real-root.html")"; r1=$?
+  rc2="$(real_code /api/documents "$tmp/real-api.out")"; r2=$?
   if [ "$r1" = 0 ] && [ "$rc1" = 200 ] && grep -qiE '<!doctype html|<html' "$tmp/real-root.html" && [ "$r2" = 0 ] && [ "$rc2" = 401 ]; then
     ok "real end-to-end through $origin from this host: GET / is 200 HTML, signed-out /api/documents is 401"
   elif [ "$r1" != 0 ] || [ "$rc1" = 403 ] || [ "$r2" != 0 ] || [ "$rc2" = 403 ]; then
@@ -282,8 +280,8 @@ else
     bad "real end-to-end through $origin: GET / gave $rc1 (wanted 200 HTML), /api/documents gave $rc2 (wanted 401)"
   fi
 fi
-tcode="$(curl -sk --max-time 8 -o /dev/null -w '%{http_code}' "$origin/api/status" 2>/dev/null)"; trc=$?
-if [ "$trc" != 0 ] || [ "${tcode:-000}" = 000 ]; then bad "the tailnet URL did not answer from this host (curl exit $trc)"; else ok "the tailnet URL answers /api/status (the exempt route) from this host, as root (HTTP $tcode)"; fi
+if tcode="$(tiy_status_probe "$origin" "$tmp/status.json")"; then ok "the tailnet URL answers /api/status (the exempt route) from this host with 200 and the expected JSON"
+else bad "the tailnet URL did not give a valid /api/status from this host (HTTP ${tcode:-none}; wanted 200 with status ok)"; fi
 
 section "g. No tunnels"
 pgrep -x cloudflared >/dev/null && bad "a cloudflared process is running" || ok "no cloudflared process"

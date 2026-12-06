@@ -114,15 +114,73 @@ eq "funnel off"           "$(tiy_funnel_state "$tmp/ours.json" 8450)" off
 eq "legacy proxy and net found" "$(printf 'a1 app\nb2 reader\nc3 proxy\nd4 net\n' | tiy_unexpected_services | tr '\n' ' ')" "c3 d4 "
 eq "clean project" "$(printf 'a1 app\nb2 reader\n' | tiy_unexpected_services | wc -l)" 0
 
-# --- firewall rules from several deployments in one transaction (round two)
-r="$(printf '9001 9000\n' | tiy_nft_render 100.64.0.1 fd7a::1 1001)"
+# --- firewall rules: only ports recorded by installed archive deployments (round three)
+r="$(printf '9001 9000\n' | tiy_nft_render 100.64.0.1 fd7a::1)"
 eq "nft single table replacement" "$(printf '%s\n' "$r" | grep -c '^delete table inet tiy$')" 1
-eq "nft keeps defaults and custom port" "$(printf '%s\n' "$r" | grep -c 'tcp dport { 8450, 8451 }')" 2
-eq "nft second uid rule has its own port" "$(printf '%s\n' "$r" | grep -c 'skuid 9001 ip daddr 100.64.0.1 tcp dport { 9000 }')" 1
-r2="$(printf '1001 9000\n1001 8451\n' | tiy_nft_render 100.64.0.1 "" 1001)"
-eq "nft production 9000 survives a later default staging install" "$(printf '%s\n' "$r2" | grep -c 'skuid 1001 ip daddr 100.64.0.1 tcp dport { 8450, 8451, 9000 }')" 1
+eq "nft custom port only, no defaults" "$(printf '%s\n' "$r" | grep -c 'tcp dport { 9000 }')" 2
+eq "nft default ports not reserved" "$(printf '%s\n' "$r" | grep -cE '845[01]')" 0
+r2="$(printf '1001 9000\n1001 8451\n' | tiy_nft_render 100.64.0.1 "")"
+eq "nft both installed" "$(printf '%s\n' "$r2" | grep -c 'skuid 1001 ip daddr 100.64.0.1 tcp dport { 9000, 8451 }')" 1
 eq "nft no ip6 rule without ip6" "$(printf '%s\n' "$r2" | grep -c ip6)" 0
-eq "nft no duplicate ports" "$(printf '1001 8450\n1001 8450\n' | tiy_nft_render 100.64.0.1 "" 1001 | grep -o 8450 | wc -l)" 1
+eq "nft no duplicate ports" "$(printf '1001 8450\n1001 8450\n' | tiy_nft_render 100.64.0.1 "" | grep -o 8450 | wc -l)" 1
+# production on a custom port; staging port 8451 belongs to another service and has no record, so it is not blocked
+mkdir -p "$tmp/dd"
+( . "$DEPLOY/lib.sh"; TIY_ROOT=/srv/x-prod TIY_BACKUP_PARENT=/mnt/x-prod TIY_PORT=9000 tiy_configure production; tiy_record_render 1001 >"$tmp/dd/this-is-you" )
+eq "record port" "$(tiy_record_get "$tmp/dd/this-is-you" port)" 9000
+eq "record root" "$(tiy_record_get "$tmp/dd/this-is-you" root)" /srv/x-prod
+eq "nft lines from records" "$(tiy_nft_lines "$tmp/dd")" "1001 9000"
+eq "nft only production on custom port" "$(tiy_nft_lines "$tmp/dd" | tiy_nft_render 100.64.0.1 "" | grep -c '8451')" 0
+printf '1001 8450\n' >"$tmp/dd/legacy"
+eq "legacy record read" "$(tiy_nft_lines "$tmp/dd" | sort | tr '\n' ' ')" "1001 8450 1001 9000 "
+
+# --- overlap with ANY recorded deployment, with custom roots (round three)
+ov() { # MODE NAME ENV... : tiy_configure then tiy_check_overlap against $tmp/dd
+  local mode="$1" name="$2"; shift 2
+  env "$@" bash -c '. "$0"; tiy_configure "$1" && tiy_check_overlap "$2" "$3"' "$DEPLOY/lib.sh" "$mode" "$tmp/dd" "$name"
+}
+rm -f "$tmp/dd/legacy"
+t "overlap: same root as production"          1 ov staging this-is-you-staging TIY_ROOT=/srv/x-prod
+t "overlap: nested in production root"        1 ov staging this-is-you-staging TIY_ROOT=/srv/x-prod/stg TIY_BACKUP_PARENT=/mnt/s
+t "overlap: root contains production root"    1 ov staging this-is-you-staging TIY_ROOT=/srv TIY_BACKUP_PARENT=/mnt/s
+t "overlap: backup parent equals production's" 1 ov staging this-is-you-staging TIY_ROOT=/srv/x-stg TIY_BACKUP_PARENT=/mnt/x-prod
+t "overlap: staging data inside prod root"    1 ov staging this-is-you-staging TIY_ROOT=/srv/x-prod/data/z TIY_BACKUP_PARENT=/mnt/s
+t "overlap: same port"                        1 ov staging this-is-you-staging TIY_ROOT=/srv/x-stg TIY_BACKUP_PARENT=/mnt/s TIY_PORT=9000
+t "overlap: disjoint root, parent and port"   0 ov staging this-is-you-staging TIY_ROOT=/srv/x-stg TIY_BACKUP_PARENT=/mnt/s TIY_PORT=9100
+t "overlap: own earlier record is skipped"    0 ov production this-is-you TIY_ROOT=/srv/x-prod TIY_BACKUP_PARENT=/mnt/x-prod TIY_PORT=9000
+printf "1001 9100\n" >"$tmp/dd/old"
+t "overlap: legacy record, same port"         1 ov staging this-is-you-staging TIY_ROOT=/srv/x-stg TIY_BACKUP_PARENT=/mnt/s TIY_PORT=9100
+rm -f "$tmp/dd/old"
+
+# --- serve equality (rollback comparison)
+printf '{"TCP":{"443":{"HTTPS":true}}}' >"$tmp/a.json"; printf '{ "TCP": {"443": {"HTTPS": true}} }' >"$tmp/b.json"
+t "serve equal"     0 tiy_serve_equal "$tmp/a.json" "$tmp/b.json"
+t "serve not equal" 1 tiy_serve_equal "$tmp/a.json" "$tmp/ours.json"
+
+# --- real_code and /api/status with a fake curl on PATH (round three)
+mkdir -p "$tmp/bin"
+cat >"$tmp/bin/curl" <<'FAKE'
+#!/bin/bash
+# FAKE_CODE, FAKE_BODY, FAKE_EXIT control the answer; -o FILE receives the body, -w prints the code.
+out=""; while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; esac; shift; done
+[ -n "$out" ] && [ "$out" != /dev/null ] && printf '%s' "${FAKE_BODY:-}" >"$out"
+[ "${FAKE_EXIT:-0}" = 0 ] && printf '%s' "${FAKE_CODE:-200}"
+exit "${FAKE_EXIT:-0}"
+FAKE
+chmod +x "$tmp/bin/curl"
+GOOD='{"status":"ok","max_upload_bytes":1000,"passphrase_set":false,"connectors_enabled":false}'
+fc() { PATH="$tmp/bin:$PATH" FAKE_CODE="$1" FAKE_BODY="$2" FAKE_EXIT="${3:-0}" "${@:4}"; }
+set -u   # the old bug aborted here: an unset variable under set -u
+rcode="$(PATH="$tmp/bin:$PATH" FAKE_CODE=401 tiy_real_code https://h:8450 h 8450 100.64.0.1 /api/documents "$tmp/o")"; rrc=$?
+eq "real_code prints the code" "$rcode" 401
+eq "real_code status is curl's (0)" "$rrc" 0
+rcode="$(PATH="$tmp/bin:$PATH" FAKE_EXIT=7 tiy_real_code https://h:8450 h 8450 100.64.0.1 / "$tmp/o")"; rrc=$?
+eq "real_code status is curl's (7)" "$rrc" 7
+t "status 200 good JSON passes"      0 fc 200 "$GOOD" 0 tiy_status_probe https://h:8450 "$tmp/s"
+t "status 502 is refused"            1 fc 502 "$GOOD" 0 tiy_status_probe https://h:8450 "$tmp/s"
+t "status 403 is refused"            1 fc 403 "$GOOD" 0 tiy_status_probe https://h:8450 "$tmp/s"
+t "status 200 wrong JSON is refused" 1 fc 200 '{"status":"nope"}' 0 tiy_status_probe https://h:8450 "$tmp/s"
+t "status 200 HTML is refused"       1 fc 200 '<html></html>' 0 tiy_status_probe https://h:8450 "$tmp/s"
+t "status curl failure is refused"   1 fc 200 "$GOOD" 7 tiy_status_probe https://h:8450 "$tmp/s"
 
 echo "test-helpers: $pass passed, $fail failed"
 [ "$fail" = 0 ]

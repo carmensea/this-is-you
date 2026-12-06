@@ -169,13 +169,14 @@ print("on" if on else "off")
 # app or reader: leftovers such as the old proxy and net containers, which may still hold tailnet state or credentials.
 tiy_unexpected_services() { awk 'NF >= 2 && $2 != "app" && $2 != "reader" { print $1 }'; }
 
-# Reads "UID PORT" lines on stdin (one per installed deployment) plus the default ports, and prints a complete nftables
-# file for table inet tiy: one drop rule per development uid covering the union of ports, applied in one transaction
-# (the leading "table" makes the following "delete table" safe on first run).
-# usage: tiy_nft_render IP4 IP6 DEFAULT_UID   (IP6 may be empty; DEFAULT_PORTS comes from TIY_PROD_PORT, TIY_STAGING_PORT)
+# Reads "UID PORT" lines on stdin (one per installed archive deployment, including the one being installed) and prints a
+# complete nftables file for table inet tiy: one drop rule per development uid covering exactly those ports, in one
+# transaction (the leading "table" makes the following "delete table" safe on first run). Default ports that no archive
+# deployment owns are never listed, so another service on 8450 or 8451 is not blocked.
+# usage: tiy_nft_render IP4 IP6   (IP6 may be empty)
 tiy_nft_render() {
-  local ip4="$1" ip6="$2" duid="$3"
-  { printf '%s %s\n%s %s\n' "$duid" "$TIY_PROD_PORT" "$duid" "$TIY_STAGING_PORT"; cat; } | awk -v ip4="$ip4" -v ip6="$ip6" '
+  local ip4="$1" ip6="$2"
+  cat | awk -v ip4="$ip4" -v ip6="$ip6" '
     $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { if (!seen[$1 " " $2]++) { ports[$1] = ports[$1] (ports[$1] == "" ? "" : ", ") $2; if (!($1 in order)) { order[$1] = ++n; uids[n] = $1 } } }
     END {
       print "# Managed by deploy/install-production.sh. Own table only: other rules are never flushed or touched."
@@ -214,4 +215,90 @@ for line in bad:
     print(line)
 sys.exit(1 if bad else 0)
 ' "$@"
+}
+
+# --- deployment records (/etc/tiy/deployments.d/NAME): what each installed deployment owns, so a later install can refuse
+# any overlap whatever the defaults are. Plain "key=value" lines; never sourced.
+
+# tiy_record_render UID: prints this deployment's record. Needs tiy_configure first.
+tiy_record_render() {
+  printf 'uid=%s\nport=%s\nroot=%s\ndata=%s\nrun=%s\nsocket=%s\nparent=%s\n' "$1" "$PORT" "$ROOT" "$DATA" "$RUN" "$SOCKET" "$PARENT"
+}
+
+# tiy_record_get FILE KEY: prints the value of KEY. Reads the legacy two-number form "UID PORT" too.
+tiy_record_get() {
+  local line k v
+  while IFS= read -r line; do
+    case "$line" in
+      *=*) k="${line%%=*}"; v="${line#*=}"; [ "$k" = "$2" ] && { printf '%s\n' "$v"; return 0; } ;;
+      *[!0-9\ ]*|"") ;;
+      *) read -r k v <<<"$line"; [ "$2" = uid ] && { printf '%s\n' "$k"; return 0; }; [ "$2" = port ] && { printf '%s\n' "$v"; return 0; } ;;
+    esac
+  done <"$1"
+  return 1
+}
+
+# tiy_nft_lines DIR: prints "UID PORT" for every record in DIR.
+tiy_nft_lines() {
+  local f u p
+  for f in "$1"/*; do
+    [ -f "$f" ] || continue
+    u="$(tiy_record_get "$f" uid)" && p="$(tiy_record_get "$f" port)" && printf '%s %s\n' "$u" "$p"
+  done
+  return 0
+}
+
+# tiy_check_overlap DIR NAME: compares this deployment (ROOT, DATA, RUN, SOCKET, PARENT, PORT after tiy_configure) with every
+# OTHER record in DIR (the file called NAME is this deployment's own earlier record and is skipped). Refuses, printing
+# each clash, when a root or backup parent equals or nests with the other's root or backup parent, the socket is the same,
+# or the port is the same. Records without paths (legacy) are compared on port only.
+tiy_check_overlap() {
+  local dir="$1" name="$2" f o bad=0 mine other op
+  for f in "$dir"/*; do
+    [ -f "$f" ] && [ "$(basename "$f")" != "$name" ] || continue
+    o="$(basename "$f")"
+    op="$(tiy_record_get "$f" port 2>/dev/null)" || op=""
+    [ -z "$op" ] || [ "$op" != "$PORT" ] || { echo "port $PORT is already recorded for deployment $o" >&2; bad=1; }
+    [ "$(tiy_record_get "$f" socket 2>/dev/null)" != "$SOCKET" ] || { echo "socket $SOCKET is already used by deployment $o" >&2; bad=1; }
+    for mine in "$ROOT" "$DATA" "$RUN" "$PARENT"; do
+      for other in root data run parent; do
+        other="$(tiy_record_get "$f" "$other" 2>/dev/null)" || continue
+        tiy_disjoint "$mine" "$other" || { echo "$mine overlaps $other, recorded for deployment $o" >&2; bad=1; }
+      done
+    done
+  done
+  return "$bad"
+}
+
+# Succeeds when two saved serve configs are identical as JSON.
+tiy_serve_equal() {
+  python3 -I -c '
+import json, sys
+a = json.load(open(sys.argv[1])) or {}
+b = json.load(open(sys.argv[2])) or {}
+sys.exit(0 if a == b else 1)' "$1" "$2"
+}
+
+# tiy_real_code ORIGIN HOSTNAME PORT IP PATH OUTFILE: GETs ORIGIN+PATH through tailscaled, printing the HTTP code. The exit
+# status is curl's. Callers capture it on the line right after the substitution: code="$(tiy_real_code ...)"; rc=$?
+tiy_real_code() {
+  curl -s --max-time 8 --resolve "$2:$3:$4" -o "$6" -w '%{http_code}' "$1$5" 2>/dev/null
+}
+
+# tiy_status_probe ORIGIN OUTFILE: GET /api/status. Succeeds only for curl success, HTTP 200 and the expected JSON shape
+# (status "ok", a boolean passphrase_set, an integer max_upload_bytes). Prints the HTTP code. 502 or anything else fails.
+tiy_status_probe() {
+  local code rc
+  code="$(curl -sk --max-time 8 -o "$2" -w '%{http_code}' "$1/api/status" 2>/dev/null)"; rc=$?
+  printf '%s\n' "${code:-000}"
+  [ "$rc" = 0 ] && [ "$code" = 200 ] || return 1
+  python3 -I -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    sys.exit(1)
+ok = (isinstance(d, dict) and d.get("status") == "ok" and isinstance(d.get("passphrase_set"), bool)
+      and isinstance(d.get("max_upload_bytes"), int) and not isinstance(d.get("max_upload_bytes"), bool))
+sys.exit(0 if ok else 1)' "$2"
 }
