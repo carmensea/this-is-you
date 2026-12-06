@@ -190,7 +190,7 @@ def scanned_pdf(*pages: list[str] | object, size: int = 30) -> bytes:
     return out.getvalue()
 
 
-def _picture_pdf(lines: list[str], how: str) -> bytes:
+def _picture_pdf(lines: list[str], how: str, label: str | None = None) -> bytes:
     """A scanned page whose picture is not a top-level image: it sits inside a Form XObject ('form'), or is inline ('inline')."""
     picture = scan_image(lines)
     width, height = picture.size
@@ -198,23 +198,26 @@ def _picture_pdf(lines: list[str], how: str) -> bytes:
     image_dict = b"/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode" % (width, height)
     draw = b"q 612 0 0 792 0 0 cm /Im0 Do Q"
     objects: list[bytes] = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"]
+    # An optional short text label on the page itself, like a page number stamped on a scan.
+    text = b"BT /F1 10 Tf 20 20 Td (%s) Tj ET " % _escape(label) if label else b""
+    font = b" /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>" if label else b""
     if how == "form":
-        objects.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /XObject << /Fm0 5 0 R >> >> >>")
-        top = b"/Fm0 Do"
+        objects.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /XObject << /Fm0 5 0 R >>%s >> >>" % font)
+        top = text + b"/Fm0 Do"
         objects.append(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(top), top))
         objects.append(b"<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /XObject << /Im0 6 0 R >> >> /Length %d >>\nstream\n%s\nendstream" % (len(draw), draw))
         objects.append(b"<< %s /Length %d >>\nstream\n%s\nendstream" % (image_dict, len(raw), raw))
     else:
-        objects.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>")
+        objects.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources <<%s >> >>" % font)
         hexed = raw.hex().encode() + b">"
-        ops = b"q 612 0 0 792 0 0 cm\nBI /W %d /H %d /CS /G /BPC 8 /F [/AHx /Fl]\nID\n%s\nEI\nQ" % (width, height, hexed)
+        ops = text + b"q 612 0 0 792 0 0 cm\nBI /W %d /H %d /CS /G /BPC 8 /F [/AHx /Fl]\nID\n%s\nEI\nQ" % (width, height, hexed)
         objects.append(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(ops), ops))
     return _assemble(objects, 1)
 
 
-def form_scan_pdf(lines: list[str]) -> bytes:
-    return _picture_pdf(lines, "form")
+def form_scan_pdf(lines: list[str], label: str | None = None) -> bytes:
+    return _picture_pdf(lines, "form", label)
 
 
-def inline_scan_pdf(lines: list[str]) -> bytes:
-    return _picture_pdf(lines, "inline")
+def inline_scan_pdf(lines: list[str], label: str | None = None) -> bytes:
+    return _picture_pdf(lines, "inline", label)

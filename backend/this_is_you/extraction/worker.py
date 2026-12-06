@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import resource
 import socket
 import sys
@@ -114,10 +115,17 @@ def forbid_network() -> None:
 
 
 def _has_image(page) -> bool:
-    # Checks the page's resources without decoding any image data.
+    """True if the page can carry a picture: a top-level image, any Form XObject (it may hold one), or an inline image.
+    Checks resources and operators without decoding any image data."""
     try:
         objects = page.get("/Resources", {}).get_object().get("/XObject", {}).get_object()
-        return any(objects[name].get_object().get("/Subtype") == "/Image" for name in objects)
+        if any(objects[name].get_object().get("/Subtype") in ("/Image", "/Form") for name in objects):
+            return True
+    except Exception:
+        pass
+    try:
+        contents = page.get_contents()
+        return contents is not None and re.search(rb"(?<![\w/])BI(?=[\s/])", contents.get_data()) is not None
     except Exception:
         return False
 
@@ -170,8 +178,9 @@ def read_pdf(source, limits: dict, today: date) -> dict:
             chars += len(text)
             pages.append((number + 1, text))
         else:
-            # A picture may be a top-level image, inside a Form XObject, or inline (BI/ID/EI), so any page without a
-            # usable text layer is a candidate, except a page with a little text and no picture (not a scan). Pages with no drawing at all are skipped here, and blank renders below.
+            # Below the usable-text threshold, a page that can carry a picture (top-level, in a Form XObject or inline) may be a
+            # scan, and a short label ("Page 1") does not make it text. So may a page with no text at all but some drawing.
+            # A page with a little text and no picture is not a scan. Pages drawing nothing are skipped here, flat renders below.
             image = _has_image(page)
             if image:
                 has_image.add(number + 1)
