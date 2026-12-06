@@ -218,3 +218,41 @@ def test_the_reader_service_takes_the_scan_limits_and_nothing_else(tmp_path):
     assert set(limits) == reader_service._LIMIT_KEYS | reader_service._OCR_KEYS
     assert all(type(v) is int for v in limits.values())
     assert set(Limits(ocr_pages=0).worker_limits()) == reader_service._LIMIT_KEYS
+
+
+def test_a_huge_page_is_never_drawn_past_the_pixel_limits():
+    for size in (100_000, 10_000_000):
+        scale = ocr.render_scale(size, size, 150)
+        assert size * scale <= ocr.MAX_SIDE_PIXELS + 1 and (size * scale) ** 2 <= ocr.MAX_PIXELS + 1
+    with pytest.raises(ocr.PageTooLarge):
+        ocr.render_scale(1e9, 10, 150)  # Would be under one pixel tall.
+
+
+def test_a_page_too_large_to_draw_is_left_unread_with_a_reason_and_the_original_kept(tmp_path):
+    import io
+    from pypdf import PdfReader, PdfWriter
+
+    writer = PdfWriter()
+    for page in PdfReader(io.BytesIO(pdfs.scanned_pdf(REPORT))).pages:
+        page.mediabox.upper_right = (14_000_000, 10)
+        writer.add_page(page)
+    out = io.BytesIO()
+    writer.write(out)
+    result = read(tmp_path, out.getvalue())
+    assert result.status == "image_only" and result.ocr_pages == [] and "too large" in (result.ocr_note or "")
+
+
+def test_unusable_ocr_on_one_page_keeps_the_text_layer_summary(tmp_path):
+    import io
+    from pypdf import PdfReader, PdfWriter
+
+    writer = PdfWriter()
+    for body in (pdfs.text_pdf(["A plain note about parking and the weather, with no medical report in it at all.", "It goes on for a while about the garden, the bus timetable and what to cook on Sunday evening."]), pdfs.scanned_pdf(["zzzz qqqq xxxx wwww vvvv", "kkkk jjjj hhhh gggg ffff", "mmmm nnnn bbbb cccc dddd"])):
+        for page in PdfReader(io.BytesIO(body)).pages:
+            writer.add_page(page)
+    out = io.BytesIO()
+    writer.write(out)
+    result = read(tmp_path, out.getvalue())
+    assert result.pages_with_text == 1 and result.ocr_pages == [] and result.status == "partial"
+    assert result.text_sha256 and len(result.text_sha256) == 64
+    assert result.ocr_note

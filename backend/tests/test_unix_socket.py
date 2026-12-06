@@ -153,3 +153,12 @@ def test_socket_settings_validation(data_dir):
         validate(Settings(data_dir=data_dir, allowed_logins=frozenset({"a@b.c"})))
     s = load_settings({"THIS_IS_YOU_DATA_DIR": str(data_dir), "THIS_IS_YOU_SOCKET": "/run/x/app.sock", "THIS_IS_YOU_PUBLIC_ORIGIN": ORIGIN, "THIS_IS_YOU_ALLOWED_LOGINS": " A@x.io,b@x.io,"})
     assert s.allowed_logins == {"a@x.io", "b@x.io"} and s.public_host == HOST
+
+
+@pytest.mark.parametrize("raw", [",", " , ", ",,,", " ", "a b@x.io", "a@x.io,bad login", "a\x01@x.io"])
+def test_a_set_but_unusable_login_allowlist_refuses_startup(tmp_path, raw):
+    data_dir = tmp_path / "d"
+    data_dir.mkdir()
+    env = {"THIS_IS_YOU_DATA_DIR": str(data_dir), "THIS_IS_YOU_SOCKET": "/run/x/app.sock", "THIS_IS_YOU_PUBLIC_ORIGIN": ORIGIN, "THIS_IS_YOU_ALLOWED_LOGINS": raw}
+    with pytest.raises(UnsafeConfiguration):
+        load_settings(env)

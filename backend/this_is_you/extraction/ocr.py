@@ -23,6 +23,10 @@ MIN_LINE_SCORE = 0.5  # RapidOCR drops lines it scores lower than this.
 MIN_PAGE_SCORE = 0.7  # A page whose lines average lower is more likely noise than text.
 
 
+class PageTooLarge(ValueError):
+    """The page claims a size that cannot be drawn within the pixel limits."""
+
+
 class OcrUnavailable(Exception):
     """The recognizer or its models are not installed here."""
 
@@ -39,7 +43,9 @@ def render_scale(width: float, height: float, dpi: int) -> float:
         raise ValueError("page has no size")
     scale = min(max(dpi, 36), MAX_DPI) / 72
     scale = min(scale, MAX_SIDE_PIXELS / max(width, height), (MAX_PIXELS / (width * height)) ** 0.5)
-    return max(scale, 0.05)
+    if min(width, height) * scale < 1:
+        raise PageTooLarge("page is too large to draw within the pixel limits")
+    return scale
 
 
 def lines_from(boxes, texts, scores) -> tuple[list[str], float]:
