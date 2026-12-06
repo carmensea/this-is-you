@@ -142,6 +142,8 @@ def validate(settings: Settings) -> Settings:
         raise UnsafeConfiguration("THIS_IS_YOU_SOCKET must be an absolute path.")
     if settings.allowed_logins and not (settings.production and settings.socket is not None):
         raise UnsafeConfiguration("THIS_IS_YOU_ALLOWED_LOGINS needs THIS_IS_YOU_SOCKET and THIS_IS_YOU_PUBLIC_ORIGIN. Its identity headers can be trusted only behind the socket.")
+    if settings.production and settings.socket is not None and not settings.allowed_logins:
+        raise UnsafeConfiguration("THIS_IS_YOU_ALLOWED_LOGINS is required behind the socket: list the tailnet logins that may use the archive.")
     if settings.web_dir is not None and not (settings.web_dir / "index.html").is_file():
         raise UnsafeConfiguration("THIS_IS_YOU_WEB_DIR does not hold a built app.")
     if settings.max_upload_bytes <= 0:

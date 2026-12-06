@@ -24,7 +24,7 @@ HOST = "voyager.example.ts.net:8450"
 
 
 def _env(tmp_path: Path, sock: Path, **extra) -> dict:
-    return {**os.environ, "THIS_IS_YOU_DATA_DIR": str(tmp_path / "data"), "THIS_IS_YOU_SOCKET": str(sock), "THIS_IS_YOU_PUBLIC_ORIGIN": ORIGIN, **extra}
+    return {**os.environ, "THIS_IS_YOU_DATA_DIR": str(tmp_path / "data"), "THIS_IS_YOU_SOCKET": str(sock), "THIS_IS_YOU_PUBLIC_ORIGIN": ORIGIN, "THIS_IS_YOU_ALLOWED_LOGINS": "ann@example.com", **extra}
 
 
 def _start(tmp_path: Path, **extra):
@@ -44,8 +44,10 @@ def _stop(process) -> None:
     process.wait(10)
 
 
-def _client(sock: Path) -> httpx.Client:
-    return httpx.Client(transport=httpx.HTTPTransport(uds=str(sock)), base_url="http://x", timeout=10)
+def _client(sock: Path, login: str | None = "ann@example.com") -> httpx.Client:
+    """Behind the socket the allowlist is always on, so by default this acts as an allowed tailnet login."""
+    headers = {"tailscale-user-login": login} if login else {}
+    return httpx.Client(transport=httpx.HTTPTransport(uds=str(sock)), base_url="http://x", timeout=10, headers=headers)
 
 
 @pytest.fixture
@@ -95,7 +97,7 @@ def test_healthcheck_command_over_the_socket(served, tmp_path):
 
 
 def test_allowlist(served_allowlist):
-    with _client(served_allowlist) as c:
+    with _client(served_allowlist, login=None) as c:
         h = {"host": HOST}
         assert c.get("/api/documents", headers=h).status_code == 403
         assert c.get("/api/documents", headers={**h, "tailscale-user-login": "eve@example.com"}).status_code == 403
@@ -161,4 +163,10 @@ def test_a_set_but_unusable_login_allowlist_refuses_startup(tmp_path, raw):
     data_dir.mkdir()
     env = {"THIS_IS_YOU_DATA_DIR": str(data_dir), "THIS_IS_YOU_SOCKET": "/run/x/app.sock", "THIS_IS_YOU_PUBLIC_ORIGIN": ORIGIN, "THIS_IS_YOU_ALLOWED_LOGINS": raw}
     with pytest.raises(UnsafeConfiguration):
+        load_settings(env)
+
+
+def test_production_socket_mode_refuses_to_start_without_an_allowlist(tmp_path):
+    env = {"THIS_IS_YOU_DATA_DIR": str(tmp_path / "data"), "THIS_IS_YOU_SOCKET": "/run/x/app.sock", "THIS_IS_YOU_PUBLIC_ORIGIN": ORIGIN}
+    with pytest.raises(UnsafeConfiguration, match="ALLOWED_LOGINS is required"):
         load_settings(env)
