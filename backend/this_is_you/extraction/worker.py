@@ -177,11 +177,18 @@ def read_pdf(source, limits: dict, today: date) -> dict:
     else:
         ocr_numbers = []
         note = None if not scanned else "Text recognition is turned off, so scanned pages were not read."
+    base = dict(summary)
     result = _finish(summary, reader, pages, ocr_numbers, len(scanned), today)
     # A scanned document nothing could be made of stays "not read", with the reason, and its original is untouched.
     patient = result["patient"] or {}
-    if ocr_numbers and not result["proposals"] and not result["lab_rows"] and not patient.get("names") and not patient.get("births"):
-        result.update(status="image_only", ocr_pages=[], pages_with_text=0, text_sha256=None, ocr_note="Text recognition found text on the scanned pages but nothing it could recognize as a report.")
+    # Judged on what the scanned pages themselves gave, so fields found in the text layer do not vouch for them.
+    on_scan = any(item.get("page") in ocr_numbers for item in [*result["proposals"], *result["lab_rows"], *patient.get("names", []), *patient.get("births", [])])
+    if ocr_numbers and not on_scan:
+        # Drop only the OCR result: the pages that have a text layer keep their own summary.
+        layer = [(n, t) for n, t in pages if n not in ocr_numbers]
+        base.update(pages_failed=base["pages_failed"] + len(ocr_numbers))
+        result = _finish(base, reader, layer, [], len(scanned), today)
+        result["ocr_note"] = "Text recognition found text on the scanned pages but nothing it could recognize as a report."
     elif note or (scanned and not ocr_numbers):
         result["ocr_note"] = note or "Text recognition found no readable text on the scanned pages."
     return result
@@ -216,6 +223,9 @@ def _recognize(data: bytes, scanned: list[int], wanted: int, limits: dict, chars
         except MemoryError:
             note = "Text recognition ran out of memory on a scanned page."
             break
+        except ocr.PageTooLarge:
+            note = "A scanned page is too large to read by text recognition, so it was left unread."
+            continue
         except Exception:
             continue
         room = limits["max_chars"] - chars - sum(len(t) for _, t in found)

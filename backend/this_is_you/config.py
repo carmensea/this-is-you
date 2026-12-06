@@ -149,6 +149,19 @@ def validate(settings: Settings) -> Settings:
     return settings
 
 
+def parse_allowed_logins(raw: str | None) -> frozenset[str]:
+    """Unset means no list. Set but empty after parsing, or with a malformed entry, is refused: it must never quietly turn the check off."""
+    if raw is None:
+        return frozenset()
+    logins = frozenset(x.strip().lower() for x in raw.split(",") if x.strip())
+    if not logins:
+        raise UnsafeConfiguration("THIS_IS_YOU_ALLOWED_LOGINS is set but holds no login. Remove it, or list the tailnet logins that may use the archive.")
+    for login in logins:
+        if len(login) > 254 or any(c.isspace() or not c.isprintable() for c in login):
+            raise UnsafeConfiguration("THIS_IS_YOU_ALLOWED_LOGINS has an entry with whitespace or control characters. Separate logins with commas.")
+    return logins
+
+
 def load_settings(env: Mapping[str, str] = os.environ) -> Settings:
     configured = env.get("THIS_IS_YOU_DATA_DIR")
     return validate(
@@ -167,6 +180,6 @@ def load_settings(env: Mapping[str, str] = os.environ) -> Settings:
             connector_redirect_uri=env.get("THIS_IS_YOU_CONNECTOR_REDIRECT_URI") or None,
             connectors_enabled=env.get("THIS_IS_YOU_CONNECTORS") == "on",
             socket=Path(env["THIS_IS_YOU_SOCKET"]) if env.get("THIS_IS_YOU_SOCKET") else None,
-            allowed_logins=frozenset(x.strip().lower() for x in env.get("THIS_IS_YOU_ALLOWED_LOGINS", "").split(",") if x.strip()),
+            allowed_logins=parse_allowed_logins(env.get("THIS_IS_YOU_ALLOWED_LOGINS")),
         )
     )
