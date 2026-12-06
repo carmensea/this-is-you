@@ -20,7 +20,18 @@ from .documents import utc_now
 from .models import AuthCredential, AuthSession
 
 COOKIE = "tiy_session"
-SECURE_COOKIE = "__Host-tiy_session"  # Browsers accept this name only over HTTPS, for this exact host and no subdomain.
+# Browsers accept a __Host- name only over HTTPS, for this exact host and no subdomain. But cookies are shared across ports
+# of one hostname: production (:8450), staging (:8451) and any other service on the same hostname all receive each other's
+# cookies, and a second app could overwrite this one. So the name carries the port, which keeps production and staging
+# from replacing each other's session. It does not stop a co-hosted service from RECEIVING the cookie, which is why
+# replaying a stolen token is also blocked by the tailnet ACL, the login allowlist and the firewall, not by the cookie.
+SECURE_COOKIE_PREFIX = "__Host-tiy_session"
+
+
+def secure_cookie_name(public_origin: str) -> str:
+    authority = public_origin.removeprefix("https://")
+    port = authority.rpartition(":")[2] if ":" in authority else "443"
+    return f"{SECURE_COOKIE_PREFIX}_{port}"
 MIN_PASSPHRASE = 12
 MAX_PASSPHRASE = 1024  # Long enough for any passphrase, short enough that hashing one is not a way to tie up the service.
 IDLE_SECONDS = 3 * 24 * 3600

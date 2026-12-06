@@ -21,6 +21,8 @@ from .conftest import CLIENT_HEADERS
 
 ORIGIN = "https://voyager.example.ts.net:8450"
 HOST = "voyager.example.ts.net:8450"
+# What tailscaled sends to a unix-socket backend: Host is rewritten to localhost, the browser's authority moves to X-Forwarded-Host.
+PROXIED = {"host": "localhost", "x-forwarded-host": HOST, "x-forwarded-proto": "https"}
 
 
 def _env(tmp_path: Path, sock: Path, **extra) -> dict:
@@ -67,26 +69,69 @@ def served_allowlist(tmp_path):
 def test_normal_request_and_socket_mode(served):
     assert stat.S_IMODE(served.stat().st_mode) == 0o660
     with _client(served) as c:
-        assert c.get("/api/status", headers={"host": HOST}).status_code == 200
-        assert c.get("/api/documents", headers={"host": HOST}).status_code == 401  # Allowed through, then asks for sign-in.
+        assert c.get("/api/status", headers=PROXIED).status_code == 200
+        assert c.get("/api/documents", headers=PROXIED).status_code == 401  # Allowed through, then asks for sign-in.
 
 
-def test_wrong_host_refused(served):
+def test_wrong_forwarded_host_refused(served):
     with _client(served) as c:
-        assert c.get("/api/documents", headers={"host": "evil.example"}).status_code == 403
-        assert c.get("/api/documents", headers={"host": "voyager.example.ts.net"}).status_code == 403  # Right name, missing port.
+        assert c.get("/api/documents", headers={**PROXIED, "x-forwarded-host": "evil.example"}).status_code == 403
+        assert c.get("/api/documents", headers={**PROXIED, "x-forwarded-host": "voyager.example.ts.net"}).status_code == 403  # Right name, missing port.
+        assert c.get("/api/documents", headers={**PROXIED, "x-forwarded-host": "voyager.example.ts.net:8451"}).status_code == 403
+
+
+def test_right_authority_but_no_forwarded_host_refused(served):
+    with _client(served) as c:
+        assert c.get("/api/documents", headers={"host": HOST}).status_code == 403  # Not what tailscaled sends.
+        assert c.get("/api/documents", headers={"host": "localhost"}).status_code == 403
+        assert c.get("/", headers={"host": "localhost"}).status_code == 403
+        assert c.post("/api/auth/login", headers={"host": "localhost", **CLIENT_HEADERS}, json={"passphrase": "x"}).status_code == 403
+
+
+def test_host_must_be_localhost_even_with_the_right_forwarded_host(served):
+    with _client(served) as c:
+        for host in (HOST, "evil.example", "localhost:8450", "127.0.0.1"):
+            assert c.get("/api/documents", headers={**PROXIED, "host": host}).status_code == 403
+        assert c.get("/api/status", headers={**PROXIED, "host": HOST}).status_code == 403
+
+
+def test_default_https_port_in_forwarded_host_is_handled_as_before(tmp_path):
+    process, sock = _start(tmp_path, THIS_IS_YOU_PUBLIC_ORIGIN="https://voyager.example.ts.net")
+    try:
+        with _client(sock) as c:
+            ok = {**PROXIED, "x-forwarded-host": "voyager.example.ts.net:443"}
+            assert c.get("/api/documents", headers=ok).status_code == 401
+            assert c.get("/api/documents", headers={**ok, "x-forwarded-host": "voyager.example.ts.net"}).status_code == 401
+            assert c.get("/api/documents", headers={**ok, "x-forwarded-host": HOST}).status_code == 403
+    finally:
+        _stop(process)
+
+
+def test_the_app_page_and_sign_in_work_through_the_proxy_headers(served):
+    with _client(served) as c:
+        assert c.post("/api/auth/login", headers={**PROXIED, **CLIENT_HEADERS, "origin": ORIGIN}, json={"passphrase": "x"}).status_code != 403
+
+
+def test_forwarded_host_is_ignored_over_tcp(data_dir):
+    dev = TestClient(create_app(Settings(data_dir=data_dir)), base_url="http://localhost", client=("127.0.0.1", 5))
+    assert dev.get("/api/documents", headers={"x-forwarded-host": "evil.example"}).status_code == 401  # Not consulted.
+    assert TestClient(create_app(Settings(data_dir=data_dir)), base_url="http://evil.example", client=("127.0.0.1", 5)).get("/api/documents", headers={"x-forwarded-host": "localhost"}).status_code == 403
+    prod = TestClient(create_app(Settings(data_dir=data_dir, public_origin=ORIGIN)), base_url="https://evil.example", client=("127.0.0.1", 5))
+    assert prod.get("/api/documents", headers={"x-forwarded-host": HOST}).status_code == 403
+    right = TestClient(create_app(Settings(data_dir=data_dir, public_origin=ORIGIN)), base_url=f"https://{HOST}", client=("127.0.0.1", 5))
+    assert right.get("/api/documents", headers={"x-forwarded-host": "evil.example"}).status_code == 401
 
 
 def test_wrong_origin_refused(served):
     with _client(served) as c:
-        assert c.get("/api/documents", headers={"host": HOST, "origin": "https://evil.example"}).status_code == 403
-        assert c.get("/api/documents", headers={"host": HOST, "origin": ORIGIN}).status_code == 401
+        assert c.get("/api/documents", headers={**PROXIED, "origin": "https://evil.example"}).status_code == 403
+        assert c.get("/api/documents", headers={**PROXIED, "origin": ORIGIN}).status_code == 401
 
 
 def test_missing_custom_header_on_post_refused(served):
     with _client(served) as c:
-        assert c.post("/api/auth/login", headers={"host": HOST}, json={"passphrase": "x"}).status_code == 403
-        assert c.post("/api/auth/login", headers={"host": HOST, **CLIENT_HEADERS}, json={"passphrase": "x"}).status_code != 403
+        assert c.post("/api/auth/login", headers=PROXIED, json={"passphrase": "x"}).status_code == 403
+        assert c.post("/api/auth/login", headers={**PROXIED, **CLIENT_HEADERS}, json={"passphrase": "x"}).status_code != 403
 
 
 def test_healthcheck_command_over_the_socket(served, tmp_path):
@@ -98,13 +143,13 @@ def test_healthcheck_command_over_the_socket(served, tmp_path):
 
 def test_allowlist(served_allowlist):
     with _client(served_allowlist, login=None) as c:
-        h = {"host": HOST}
+        h = PROXIED
         assert c.get("/api/documents", headers=h).status_code == 403
         assert c.get("/api/documents", headers={**h, "tailscale-user-login": "eve@example.com"}).status_code == 403
         assert c.get("/api/documents", headers={**h, "tailscale-user-login": "ANN@example.com"}).status_code == 401
         # The health check is exempt.
         assert c.get("/api/status", headers={"host": "localhost"}).status_code == 200
-        assert c.get("/api/status", headers=h).status_code == 403
+        assert c.get("/api/status", headers={**h, "x-forwarded-host": "evil.example"}).status_code == 403
 
 
 def test_too_open_parent_refused(tmp_path):

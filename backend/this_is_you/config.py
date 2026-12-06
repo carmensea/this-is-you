@@ -60,6 +60,12 @@ class Settings:
         return self.public_origin.removeprefix("https://").removesuffix(":443") if self.public_origin else None
 
     @property
+    def cookie_name(self) -> str:
+        from .auth import COOKIE, secure_cookie_name
+
+        return secure_cookie_name(self.public_origin) if self.public_origin else COOKIE
+
+    @property
     def backup_key_path(self) -> Path:
         return self.data_dir / "backup-key.json"
 

@@ -171,7 +171,7 @@ def test_malformed_files_fail_cleanly(tmp_path, body):
 def test_decompression_bomb_is_contained(tmp_path):
     started = time.monotonic()
     result = read(tmp_path, pdfs.decompression_bomb_pdf(300), Limits(wall_seconds=30, memory_bytes=256 * 1024 * 1024))
-    assert result.status in ("too_complex", "failed", "no_text", "partial")
+    assert result.status in ("too_complex", "failed", "no_text", "partial", "image_only")  # A page with drawing but no text is tried by OCR, which the memory limit stops.
     assert result.proposals == []
     assert time.monotonic() - started < 35
 
