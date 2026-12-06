@@ -44,6 +44,7 @@ function backendWith(answer: Answer = { state: 'stored' }, documents = [toArchiv
   return {
     ...fakeImportServer(answer),
     maxUploadBytes: 1000,
+    connectorsEnabled: false,
     listDocuments: vi.fn(async () => documents),
     decide: vi.fn(async () => toArchiveDocument(dto())),
     setReview: vi.fn(async () => toArchiveDocument(dto())),

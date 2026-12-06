@@ -3,6 +3,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { App } from '../App';
 import { syntheticArchive } from '../data/syntheticArchive';
 import { AppStore, VIEW_LABELS, VIEWS, type AppState } from '../state/store';
+import type { DocumentsBackend } from '../services/archiveApi';
 import { StoreContext } from '../state/useStore';
 
 function mount(state: Partial<AppState> = {}) {
@@ -67,12 +68,19 @@ describe('interactions', () => {
     fireEvent.keyDown(screen.getByRole('slider'), { key:'End' });
     expect(store.state.cur).toBe(syntheticArchive.today);
   });
-  it('opens Connected sources from Settings, and the demo archive has none', () => {
-    const { store, container } = mount();
+  it('shows no Settings or Connected sources while connections are paused', () => {
+    const { store } = mount();
+    expect(screen.queryByRole('button', { name:'Settings' })).toBeNull();
+    store.go('sources');
+    expect(store.state.view).toBe('overview');
+  });
+  it('opens Connected sources from Settings when the service has turned connections on', () => {
+    window.location.hash = '';
+    const store = new AppStore(syntheticArchive, {}, { connectorsEnabled: true } as unknown as DocumentsBackend);
+    const { container } = render(<StoreContext.Provider value={store}><App /></StoreContext.Provider>);
     fireEvent.click(screen.getByRole('button', { name:'Settings' }));
     expect(store.state.view).toBe('sources');
     expect(screen.getByRole('heading', { name:'Connected sources' })).toBeTruthy();
-    expect(container.textContent).toContain('The demo archive is fictional and has none.');
     expect(container.textContent).not.toContain('—');
   });
   it('states that import is simulated', () => {

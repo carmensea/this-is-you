@@ -247,6 +247,7 @@ export class AppStore {
     private backend: DocumentsBackend | null = null,
   ) {
     this.state = { ...initialState, ...overrides };
+    if (this.state.view === 'sources' && !this.connectorsEnabled) this.state.view = 'overview';
     this.imports = new BatchImporter(this, backend);
   }
 
@@ -285,7 +286,7 @@ export class AppStore {
 
   // Navigation
   go = (view: View, extra: Partial<AppState> = {}) => {
-    this.setState({ view, notice: null, ...extra });
+    this.setState({ view: view === 'sources' && !this.connectorsEnabled ? 'overview' : view, notice: null, ...extra });
     scrollTop();
   };
   /** Navigate and remember where to return to, keeping the scroll position. */
@@ -453,6 +454,11 @@ export class AppStore {
       (imp) => this.setState({ imp }),
     );
   };
+
+  /** Provider connections are paused by default. Only a real archive whose service turned them on shows them. */
+  get connectorsEnabled() {
+    return this.backend?.connectorsEnabled === true;
+  }
 
   // Real uploads
   get maxUploadBytes() {

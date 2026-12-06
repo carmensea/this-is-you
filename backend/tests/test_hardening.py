@@ -33,8 +33,8 @@ PASSPHRASE = "fictional correct horse battery"
 PY = [sys.executable, "-m", "this_is_you"]
 
 
-def anonymous(data_dir: Path) -> TestClient:
-    return TestClient(create_app(Settings(data_dir=data_dir)), base_url="http://localhost", client=("127.0.0.1", 50000))
+def anonymous(data_dir: Path, **settings) -> TestClient:
+    return TestClient(create_app(Settings(data_dir=data_dir, **settings)), base_url="http://localhost", client=("127.0.0.1", 50000))
 
 
 def login(client: TestClient, passphrase: str = PASSPHRASE, **headers):
@@ -55,7 +55,9 @@ def _every_route(app) -> list[tuple[str, str]]:
     return [(method.upper(), re.sub(r"\{[^}]+\}", "0" * 32, path)) for path, methods in app.openapi()["paths"].items() for method in methods]
 
 
-def test_every_route_but_the_listed_ones_needs_a_session(anon):
+def test_every_route_but_the_listed_ones_needs_a_session(data_dir):
+    anon = anonymous(data_dir, connectors_enabled=True)  # Provider connections are paused by default; their routes are checked when opted in.
+    auth.set_passphrase(anon.app.state.sessions, PASSPHRASE)
     routes = _every_route(anon.app)
     assert len(routes) > 25, "the route list should not have come back nearly empty"
     assert {("GET", "/api/documents/" + "0" * 32 + "/content"), ("GET", "/api/identity"), ("POST", "/api/backups"), ("GET", "/api/backups")} <= set(routes)
@@ -85,7 +87,7 @@ def test_no_route_hides_from_the_list_above(anon):
 def test_only_two_requests_are_open(anon):
     assert PUBLIC == {("GET", "/api/status"), ("POST", "/api/auth/login")}
     assert PROVIDER_RETURN == ("GET", "/api/connections/callback")  # The one more, which needs a provider's state instead.
-    assert set(anon.get("/api/status").json()) == {"status", "max_upload_bytes", "passphrase_set"}
+    assert set(anon.get("/api/status").json()) == {"status", "max_upload_bytes", "passphrase_set", "connectors_enabled"}
 
 
 def test_no_web_route_can_set_or_replace_a_passphrase(anon):

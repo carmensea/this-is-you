@@ -49,12 +49,14 @@ export function Header({ v }: { v: VM }) {
           >
             {v.switchLabel}
           </button>
-          <button
-            onClick={v.openSettings}
-            style={{ fontSize: 13, color: C.muted, borderBottom: `1px solid ${C.faint}` }}
-          >
-            Settings
-          </button>
+          {v.showSettings && (
+            <button
+              onClick={v.openSettings}
+              style={{ fontSize: 13, color: C.muted, borderBottom: `1px solid ${C.faint}` }}
+            >
+              Settings
+            </button>
+          )}
         </div>
       </div>
     </header>

@@ -85,6 +85,7 @@ const docDto = (over: Partial<DocumentDto> = {}): DocumentDto => ({
 function fakeBackend(): DocumentsBackend {
   return {
     maxUploadBytes: 1000,
+    connectorsEnabled: false,
     listDocuments: vi.fn(async (): Promise<ArchiveDocument[]> => [toArchiveDocument(docDto())]),
     ...readinessStub(),
     decide: vi.fn(),

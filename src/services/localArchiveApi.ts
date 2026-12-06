@@ -293,10 +293,11 @@ export async function signIn(passphrase: string): Promise<string | null> {
 }
 
 export async function connectLocalArchive(): Promise<{ api: ArchiveApi; backend: DocumentsBackend }> {
-  const status = await getJson<{ max_upload_bytes: number; passphrase_set?: boolean }>('/api/status');
+  const status = await getJson<{ max_upload_bytes: number; passphrase_set?: boolean; connectors_enabled?: boolean }>('/api/status');
   if (status.passphrase_set === false) throw new ArchiveReadError('setup_required');
   const backend: DocumentsBackend = {
     maxUploadBytes: status.max_upload_bytes,
+    connectorsEnabled: status.connectors_enabled === true,
     listDocuments,
     decide: (id, field, decision: FieldDecision) => send(`/api/documents/${id}/metadata/${field}`, decision),
     setReview: (id, complete) => send(`/api/documents/${id}/review`, { complete }),

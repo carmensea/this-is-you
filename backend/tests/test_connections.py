@@ -25,7 +25,7 @@ from this_is_you.connectors.keys import SIGNING_KEY, TOKEN_KEY, ConnectorKeys
 from this_is_you.connectors import providers
 from this_is_you.connectors.providers import SANDBOX, SANDBOX_MARKER
 
-from .conftest import CLIENT_HEADERS, client_for, make_pdf
+from .conftest import CLIENT_HEADERS, client_for as _client_for, make_pdf
 
 BASE = "https://fhir.epic.com/interconnect-fhir-oauth/api/FHIR/R4"
 OAUTH = "https://fhir.epic.com/interconnect-fhir-oauth/oauth2"
@@ -148,6 +148,11 @@ class FakeEpic:
         self.issued += 1
         self.refresh_current = f"refresh-fictional-{self.issued}"
         return self.refresh_current
+
+
+def client_for(data_dir, **settings):
+    """Provider connections are paused by default, so every test here opts in explicitly."""
+    return _client_for(data_dir, connectors_enabled=True, **settings)
 
 
 def sandbox_archive(path):
@@ -1064,3 +1069,32 @@ def test_a_stale_request_to_sign_in_again_cannot_undo_a_disconnect(setup, data_d
     service._needs_sign_in(c, "epic-sandbox", row_id, generation)  # What a sync that started before the disconnect would do.
     assert stored(data_dir)[2] == "disconnected"
 
+
+
+# ---- Paused by default
+
+def test_by_default_no_connections_route_exists_and_nothing_is_built(data_dir, monkeypatch):
+    built = []
+    monkeypatch.setattr(ProviderClient, "__init__", lambda self, *a, **k: built.append(1))
+    app_client = _client_for(sandbox_archive(data_dir), epic_nonproduction_client_id=CLIENT_ID)
+    assert not hasattr(app_client.app.state, "connectors")
+    for method, path in [("GET", "/api/connections"), ("GET", "/api/connections/callback?code=x&state=y"),
+                         ("POST", "/api/connections/epic-sandbox/authorize"), ("POST", "/api/connections/epic-sandbox/sync"),
+                         ("POST", "/api/connections/epic-sandbox/confirm-identity"), ("DELETE", "/api/connections/epic-sandbox")]:
+        assert app_client.request(method, path, headers=CLIENT_HEADERS).status_code == 404, (method, path)
+    assert app_client.get("/api/status").json()["connectors_enabled"] is False
+    assert not built
+
+
+def test_only_the_exact_word_on_turns_connections_on():
+    from this_is_you.config import load_settings
+
+    env = {"THIS_IS_YOU_DATA_DIR": "/nonexistent-fictional/archive"}
+    assert load_settings(env).connectors_enabled is False
+    for value in ("", "1", "true", "ON", "yes", " on"):
+        assert load_settings({**env, "THIS_IS_YOU_CONNECTORS": value}).connectors_enabled is False
+    assert load_settings({**env, "THIS_IS_YOU_CONNECTORS": "on"}).connectors_enabled is True
+
+
+def test_when_on_status_says_so(data_dir):
+    assert client_for(data_dir).get("/api/status").json()["connectors_enabled"] is True
