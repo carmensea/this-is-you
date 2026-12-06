@@ -1,12 +1,14 @@
 #!/bin/bash
 # The one privileged entry point. Run once by the admin with sudo. Safe to run again.
 #
-#   sudo deploy/install-production.sh --allowed-logins you@example.com            # production: /srv/this-is-you, port 8450
-#   sudo deploy/install-production.sh --staging --allowed-logins you@example.com  # staging copy: /srv/this-is-you-staging, port 8451
+#   sudo deploy/install-production.sh --allowed-logins you@example.com            # production: /srv/this-is-you, https://archive.<tailnet>.ts.net
+#   sudo deploy/install-production.sh --staging --allowed-logins you@example.com  # staging copy: /srv/this-is-you-staging, https://archive-staging.<tailnet>.ts.net
 #   deploy/install-production.sh --dry-run [--staging] --allowed-logins ...       # prints every action, changes nothing
+#   Options: --ts-hostname NAME, --retire-legacy-host-mapping (staging installs made by the older design), TIY_TS_AUTHKEY_FILE=FILE (unattended join).
 #
-# It never reads, prints or logs a passphrase or any record. It only ADDS one tailscale serve mapping and never resets
-# or replaces the others. Staging uses its own root, env file, port, project name and units, so production stays untouched.
+# Each deployment gets its OWN tailscaled (a systemd unit, userspace networking, its own private Tailscale node) and publishes
+# the app on that node only. It never reads, prints or logs a passphrase, a record or an auth key, and never changes the host's
+# main Tailscale node or its serve config.
 set -euo pipefail
 # Nothing from the checkout is sourced or run as root until it has been verified (section "Trust" in docs/deployment.md).
 # Plan: verify this checkout, stage the exact HEAD commit into a root-only directory, then re-run this script from there.
@@ -40,9 +42,9 @@ tiy_verify_tree() {
 }
 # END verify-tree
 
-mode=production dry=0 logins="${TIY_ALLOWED_LOGINS:-}" agent_user=agent origin="" ref=HEAD skip_verify=0 staged=""
+mode=production dry=0 logins="${TIY_ALLOWED_LOGINS:-}" agent_user=agent ref=HEAD skip_verify=0 staged="" retire_legacy=0 ts_hostname_arg=""
 orig_args=("$@")
-usage() { sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --staging) mode=staging ;;
@@ -50,7 +52,8 @@ while [ $# -gt 0 ]; do
     --dry-run) dry=1 ;;
     --allowed-logins) logins="${2:?--allowed-logins needs a value}"; shift ;;
     --agent-user) agent_user="${2:?}"; shift ;;
-    --origin) origin="${2:?}"; shift ;;
+    --ts-hostname) ts_hostname_arg="${2:?--ts-hostname needs a value}"; shift ;;
+    --retire-legacy-host-mapping) retire_legacy=1 ;;
     --source-ref) ref="${2:?}"; shift ;;
     --skip-verify) skip_verify=1 ;;
     --staged) staged="${2:?}"; shift ;;   # internal: set by the first stage when it re-runs itself from the staged copy
@@ -117,7 +120,8 @@ else
   sha="$(printf '%s' "$full_sha" | cut -c1-12)"
 fi
 
-tiy_configure "$mode" || boot_die "unusable paths or port (see above)."
+[ -z "$ts_hostname_arg" ] || export TIY_TS_HOSTNAME="$ts_hostname_arg"
+tiy_configure "$mode" || boot_die "unusable paths or hostname (see above)."
 
 say() { printf '%s\n' "$*"; }
 step() { printf '\n== %s\n' "$*"; }
@@ -142,87 +146,128 @@ for d in "$ROOT" "$PARENT"; do
   printf '%s\n' "$problems" | head -n 3 >&2
   say "NOTE dry run as a normal user: a real run would REFUSE $d (untrusted ancestor, first few problems above)."
 done
-# Every installed deployment records its own paths and port here. Whatever the defaults, a new install must not equal or nest
-# with another recorded deployment (it would rewrite that one's env, release and socket), nor reuse its port.
+# Every installed deployment records its own paths, hostname and UDP port here. Whatever the defaults, a new install must not
+# equal or nest with another recorded deployment (it would rewrite that one's env, release and socket), nor reuse its node name or port.
 DEPLOY_D="$TIY_DEPLOY_D"
-tiy_check_overlap "$DEPLOY_D" "$PROJECT" || die "this deployment overlaps another installed one (see above). Nothing was changed. Choose other TIY_ROOT, TIY_BACKUP_PARENT or TIY_PORT values."
+tiy_check_overlap "$DEPLOY_D" "$PROJECT" || die "this deployment overlaps another installed one (see above). Nothing was changed. Choose other TIY_ROOT, TIY_BACKUP_PARENT, --ts-hostname or TIY_TS_UDP_PORT values."
 [ -n "$logins" ] || die "give --allowed-logins (comma-separated tailnet logins allowed to sign in)."
 # An empty parsed list would switch the app's identity check off, so it is refused, as is any entry that is not name@domain.
 logins="$(tiy_validate_logins "$logins")" || die "--allowed-logins must be one or more logins like name@example.com, separated by commas."
-say "Mode: $mode  root: $ROOT  port: $PORT  project: $PROJECT"
+authkey_file="${TIY_TS_AUTHKEY_FILE:-}"
+login_timeout="${TIY_TS_LOGIN_TIMEOUT:-600}"
+case "$login_timeout" in ""|*[!0-9]*) die "TIY_TS_LOGIN_TIMEOUT must be a number of seconds." ;; esac
+say "Mode: $mode  root: $ROOT  project: $PROJECT  tailscale node name: $TS_HOST"
 
 # ---------------------------------------------------------------- 0. preflight (read-only)
 step "0. Preflight"
-for tool in docker tailscale nft python3 git systemctl; do
+for tool in docker tailscale tailscaled python3 git systemctl; do
   if have "$tool"; then say "found $tool"; elif [ "$dry" = 1 ]; then say "NOTE $tool not found here (needed for a real run)"; else die "$tool is required."; fi
 done
+if [ "$retire_legacy" = 1 ] && [ "$dry" = 0 ]; then have nft || die "nft is required to retire the old firewall table."; fi
 agent_uid=""
 if id -u "$agent_user" >/dev/null 2>&1; then agent_uid="$(id -u "$agent_user")"; say "development account: $agent_user (uid $agent_uid)"
 elif [ "$dry" = 1 ]; then agent_uid=1001; say "NOTE no account $agent_user here, using uid 1001 for the dry run"
 else die "no account named $agent_user. Pass --agent-user NAME for the account the development agents use."; fi
 [ "$agent_uid" != 0 ] || die "the development account cannot be root."
+tsd_bin="$(command -v tailscaled 2>/dev/null || true)"; [ -n "$tsd_bin" ] || tsd_bin=/usr/sbin/tailscaled
 
-ts_ip4="" ts_ip6="" ts_dns=""
-if have tailscale; then
-  ts_ip4="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
-  ts_ip6="$(tailscale ip -6 2>/dev/null | head -n1 || true)"
-  ts_dns="$(tailscale status --json 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null || true)"
+if [ -n "$authkey_file" ]; then
+  if [ -e "$authkey_file" ] || [ "$dry" = 0 ]; then
+    if problems="$(tiy_authkey_file_ok "$authkey_file" 0 2>&1)"; then :
+    elif [ "$dry" = 1 ] && [ "$enforce" = 0 ]; then say "NOTE dry run as a normal user: a real run would REFUSE the key file: $problems"
+    else printf '%s\n' "$problems" >&2; die "TIY_TS_AUTHKEY_FILE is not acceptable (see above). Nothing was changed."; fi
+  else say "NOTE $authkey_file does not exist here; a real run would require it to be a root-owned file, mode 0600 or tighter."; fi
+  say "unattended join: the auth key will be read from $authkey_file by tailscale itself and is never printed or logged"
+else
+  say "interactive join: a one-time login link will be printed; open it in a browser and approve the node (waits up to ${login_timeout}s)"
 fi
-[ -n "$ts_ip4" ] || { [ "$dry" = 1 ] && ts_ip4=100.64.0.1 && say "NOTE no tailscale IP here, using a placeholder"; } || true
-[ -n "$ts_ip4" ] || die "tailscale has no IPv4 address. Is it up?"
-if [ -z "$origin" ]; then
-  [ -n "$ts_dns" ] || { [ "$dry" = 1 ] && ts_dns=this-machine.example.ts.net && say "NOTE no tailnet name here, using a placeholder"; } || true
-  [ -n "$ts_dns" ] || die "could not read this machine's tailnet name. Pass --origin https://NAME:$PORT."
-  origin="https://$ts_dns:$PORT"
-fi
-case "$origin" in https://*:"$PORT") ;; *) die "origin must be https://HOST:$PORT, got: $origin" ;; esac
-say "tailnet address $ts_ip4${ts_ip6:+ and $ts_ip6}; the app will answer on $origin"
 
-# The port check happens now, before anything is changed, and again just before publishing.
-serve_now="$(mktemp)"; before_pub="$(mktemp)"
-created=0 publish_done=0   # created=1 only after our serve command succeeded AND the read-back showed exactly our mapping (host:port, "/" handler, our socket)
-manual_off() { say "To remove it yourself, first look: tailscale serve status. If port $PORT is ours (host $pubkey, path /, proxy unix:$SOCKET), run: tailscale serve --https=$PORT off (this removes only that one port's mapping; never use 'tailscale serve reset')."; }
-# Removes only the mapping this run created, and only if a fresh read still shows exactly that mapping. When ownership is
-# uncertain it leaves everything alone and prints what to do. A mapping that existed before this run is never touched.
-rollback_publish() {
-  [ "$created" = 1 ] || { say "this run did not confirm creating a mapping on port $PORT, so nothing is removed (a mapping already there is left exactly as it was)"; return 0; }
-  created=0
-  if ! { tailscale serve status --json >"$serve_now" 2>/dev/null && tiy_serve_json_ok "$serve_now"; }; then
-    say "WARNING: could not re-read the serve config, so ownership of port $PORT is uncertain and it is left in place."; manual_off; return 0
+# The host's MAIN node is only ever read. Its serve config is saved now and compared at the end: it must be unchanged.
+tmpd="$(mktemp -d)"; chmod 0700 "$tmpd"
+main_before="$tmpd/main-serve-before.json"; main_after="$tmpd/main-serve-after.json"; serve_now="$tmpd/serve-now.json"; used_udp="$tmpd/used-udp"
+main_snap=0
+if have tailscale && tailscale serve status --json >"$main_before" 2>/dev/null && tiy_serve_json_ok "$main_before"; then main_snap=1; say "saved the host node's serve config (read-only) to compare after the install"
+else say "NOTE could not read the host node's serve config here, so 'unchanged' cannot be proven by this run."; fi
+
+# Legacy design: an older install published on the host node (host:PORT -> our socket) with an nftables drop rule.
+legacy_pending=0; legacy_port=""; legacy_uid=""; main_dns=""; main_ip4=""; main_ip6=""; out=""
+legacy_rec="$DEPLOY_D/$PROJECT"
+if [ -f "$legacy_rec" ] && tiy_record_is_legacy "$legacy_rec"; then
+  if [ "$retire_legacy" = 0 ]; then
+    die "$legacy_rec belongs to an install of the older design (published on the host's shared Tailscale node, port $(tiy_record_get "$legacy_rec" port)). Nothing was changed. Run again with --retire-legacy-host-mapping to replace it (it removes only that exact mapping, firewall table, unit and record), or remove them yourself first."
   fi
-  if [ "$(tiy_port_state "$serve_now" "$PORT" "$SOCKET" "$pubkey")" != ours ]; then
-    say "WARNING: port $PORT no longer matches exactly our mapping (another change happened, or it is not ours). Left in place."; manual_off; return 0
-  fi
-  say "ROLLBACK: removing only the mapping this run created on port $PORT"
-  tailscale serve --https="$PORT" off || { say "WARNING: 'tailscale serve --https=$PORT off' failed."; manual_off; }
-  if tailscale serve status --json >"$serve_now" 2>/dev/null && tiy_serve_equal "$before_pub" "$serve_now"; then say "the serve config is identical to the snapshot taken before publishing"
-  else say "WARNING: the serve config differs from the snapshot taken before publishing, or could not be read. Check: tailscale serve status"; fi
+  legacy_pending=1; legacy_port="$(tiy_record_get "$legacy_rec" port)"; legacy_uid="$(tiy_record_get "$legacy_rec" uid)"
+elif [ "$retire_legacy" = 1 ]; then say "NOTE --retire-legacy-host-mapping given but $legacy_rec is not an old-design record: nothing to retire."; fi
+legacy_manual() {
+  cat >&2 <<MAN
+Nothing was retired. The old install does not match exactly what this script would remove, so do it by hand if you want it gone:
+  1. Look: tailscale serve status        (the old mapping is host:${legacy_port:-PORT} -> unix:$SOCKET; remove only that one: tailscale serve --https=${legacy_port:-PORT} off, never 'serve reset')
+  2. Look: cat $NFT_FILE; sudo nft list table inet tiy; systemctl cat $NFT_UNIT    (remove only if they hold nothing but this deployment's rule)
+  3. Then: sudo systemctl disable --now $NFT_UNIT; sudo rm -f $NFT_FILE $TIY_SYSTEMD_DIR/$NFT_UNIT; sudo systemctl daemon-reload; sudo rm $legacy_rec
+MAN
 }
+if [ "$legacy_pending" = 1 ]; then
+  say "old-design install found (port $legacy_port, uid $legacy_uid). Checking that it matches exactly what --retire-legacy-host-mapping removes:"
+  why=""
+  if [ "$main_snap" = 0 ]; then why="the host node's serve config could not be read"
+  elif ! tailscale status --json >"$tmpd/main-status.json" 2>/dev/null || ! main_dns="$(tiy_status_dns "$tmpd/main-status.json")"; then why="the host node's own name could not be read"
+  elif [ "$(tiy_record_get "$legacy_rec" root)" != "$ROOT" ] || [ "$(tiy_record_get "$legacy_rec" socket)" != "$SOCKET" ]; then why="the record's root or socket is not this deployment's"
+  elif ! out="$(tiy_legacy_mapping_check "$main_before" "$legacy_port" "$SOCKET" "$main_dns:$legacy_port")"; then why="$out"
+  elif tiy_legacy_others_present "$DEPLOY_D" "$PROJECT"; then why="another deployment record shares the old firewall table"
+  else
+    main_ip4="$(tailscale ip -4 2>/dev/null | head -n1 || true)"; main_ip6="$(tailscale ip -6 2>/dev/null | head -n1 || true)"
+    if [ -z "$main_ip4" ]; then why="the host node has no IPv4 address to compare the firewall file with"
+    elif ! tiy_legacy_nft_matches "$NFT_FILE" "$legacy_uid" "$legacy_port" "$main_ip4" "$main_ip6"; then why="$NFT_FILE is not exactly the old rule for this one deployment"
+    elif ! tiy_legacy_nft_unit_render | cmp -s - "$TIY_SYSTEMD_DIR/$NFT_UNIT"; then why="$TIY_SYSTEMD_DIR/$NFT_UNIT is not exactly the old unit"; fi
+  fi
+  if [ -n "$why" ]; then printf 'REFUSED: %s\n' "$why" >&2; legacy_manual; die "the old-design install does not match exactly. Nothing was changed."; fi
+  say "exact match: mapping host:$legacy_port '/' -> unix:$SOCKET (Funnel off), $NFT_FILE, $NFT_UNIT and the record. They will be removed AFTER the new node is published and verified."
+fi
+
+# The node's UDP port: not the host node's 41641, not another deployment's, not in use.
+{ have ss && ss -lunH 2>/dev/null | awk '{n = split($4, a, ":"); print a[n]}' || true; } >"$used_udp"
+TS_UDP="$(tiy_pick_udp_port "$DEPLOY_D" "$PROJECT" "$used_udp" "${TIY_TS_UDP_PORT:-}")" || die "could not choose a UDP port for this deployment's tailscaled."
+say "own tailscaled: unit $TS_UNIT.service, UDP port $TS_UDP, state $TS_DIR (root only), node name $TS_HOST"
+origin="https://$TS_HOST.<tailnet>.ts.net"   # a placeholder until the node has joined; the real name is read from the node itself
+
+# State this run created, so a failure removes only that.
+created=0 publish_done=0 ts_started=0
+rollback_node() { # stops and disables only a unit this run started; keeps state so a re-run does not need a new login
+  [ "$ts_started" = 1 ] || return 0
+  ts_started=0
+  say "ROLLBACK: stopping and disabling $TS_UNIT.service, which this run started (its state under $TS_DIR is kept; if the node already joined, you can also delete the device '$TS_HOST' in the Tailscale admin console)"
+  systemctl disable --now "$TS_UNIT.service" >/dev/null 2>&1 || say "WARNING: could not stop $TS_UNIT.service. Run: sudo systemctl disable --now $TS_UNIT.service"
+}
+manual_off() { say "To remove the mapping yourself: tailscale --socket=$TS_SOCK serve status, then tailscale --socket=$TS_SOCK serve --https=443 off (this node only; never touch the host's main node)."; }
+# Removes only the mapping this run created, and only if a fresh read still shows exactly that mapping.
+rollback_publish() {
+  [ "$created" = 1 ] || { say "this run did not confirm creating a mapping, so none is removed (a mapping already there is left exactly as it was)"; return 0; }
+  created=0
+  if ! { tsc serve status --json >"$serve_now" 2>/dev/null && tiy_serve_json_ok "$serve_now"; }; then
+    say "WARNING: could not re-read this node's serve config, so ownership of the mapping is uncertain and it is left in place."; manual_off; return 0
+  fi
+  if [ "$(tiy_single_mapping_state "$serve_now" "$SOCKET" "${origin#https://}:443")" != ours ]; then
+    say "WARNING: the node's mapping no longer matches exactly ours. Left in place."; manual_off; return 0
+  fi
+  say "ROLLBACK: removing only the mapping this run created on this deployment's own node"
+  tsc serve --https=443 off || { say "WARNING: 'serve --https=443 off' failed."; manual_off; }
+}
+rollback_all() { rollback_publish || true; rollback_node || true; }
 cleanup() {
-  if [ "$created" = 1 ] && [ "$publish_done" = 0 ]; then rollback_publish || true; fi   # any unexpected exit after publishing
-  rm -f "$serve_now" "$before_pub"; if [ -n "$staged" ]; then rm -rf "$staged"; fi
+  local rc=$?
+  if [ "$rc" != 0 ] && [ "$publish_done" = 0 ]; then rollback_all; fi   # any unexpected exit before the install was verified
+  rm -rf "${tmpd:?}"; if [ -n "$staged" ]; then rm -rf "${staged:?}"; fi
 }
 trap cleanup EXIT
-# A failed or unreadable query is never treated as an empty config: that could hide a mapping on our port.
-# Only a machine without tailscale (dry run) gets an empty one.
-current_serve() {
-  if have tailscale; then
-    if tailscale serve status --json >"$serve_now" 2>/dev/null && tiy_serve_json_ok "$serve_now"; then return 0; fi
-    if [ "$dry" = 1 ]; then echo "NOTE could not read tailscale serve status here; a real run would abort. Using an empty config for this dry run."; echo '{}' >"$serve_now"; return 0; fi
-    die "could not read 'tailscale serve status --json' (or it was not valid). Nothing was changed. Check that tailscaled is running and that you are root."
+# A failed or unreadable query is never treated as an empty config. Only a machine without a node socket (dry run) gets an empty one.
+current_serve() { # reads THIS deployment's node
+  if have tailscale && [ -S "$TS_SOCK" ]; then
+    if tsc serve status --json >"$serve_now" 2>/dev/null && tiy_serve_json_ok "$serve_now"; then return 0; fi
+    die "could not read this node's 'serve status --json' (or it was not valid). Check: systemctl status $TS_UNIT"
   fi
+  [ "$dry" = 1 ] || die "this deployment's tailscaled socket $TS_SOCK is missing."
   echo '{}' >"$serve_now"
 }
-current_serve
-pubkey="${origin#https://}"   # host:port, the key Tailscale uses for the Web mapping
-state="$(tiy_port_state "$serve_now" "$PORT" "$SOCKET" "$pubkey")"
-say "tailscale port $PORT: $state"
-[ "$state" != conflict ] || die "tailscale already uses port $PORT for something else. Nothing was changed. Choose another port with TIY_PORT, or look with: tailscale serve status"
-for p in $(tiy_ports "$DEPLOY_D"); do   # archive ports only: another app's port is none of our business
-  [ "$p" = "$PORT" ] && continue
-  [ "$(tiy_funnel_state "$serve_now" "$p")" = off ] || die "Funnel is on for port $p. Turn it off first: tailscale funnel --https=$p off"
-done
-[ "$(tiy_funnel_state "$serve_now" "$PORT")" = off ] || die "Funnel is on for port $PORT. Turn it off first: tailscale funnel --https=$PORT off"
 
 # ---------------------------------------------------------------- 1. accounts
 step "1. Service accounts (no login, no home)"
@@ -253,12 +298,14 @@ step "2. Directories"
 run install -d -m 0711 -o root -g root "$ROOT"
 run install -d -m 0700 -o 10001 -g 10001 "$DATA"
 run install -d -m 0700 -o 10001 -g 10001 "$RUN"
-run install -d -m 0700 -o root -g root "$SECRETS" "$REPORTS"
+run install -d -m 0700 -o root -g root "$SECRETS" "$REPORTS" "$TS_DIR" "$TS_STATE"
 run install -d -m 0755 -o root -g root "$ROOT/release"
 # 0711: the app must pass through this folder to reach the drive, but nothing can list it. The drive itself is 0700.
+drive_mounted=0
 if [ "$mode" = production ]; then
   run install -d -m 0711 -o root -g root "$PARENT"
   if mountpoint -q "$DRIVE" 2>/dev/null; then
+    drive_mounted=1
     [ ! -L "$DRIVE" ] || die "$DRIVE is a symlink. Refusing to touch it."
     run chown -h 10001:10001 "$DRIVE"
     run chmod 0700 "$DRIVE"
@@ -266,7 +313,7 @@ if [ "$mode" = production ]; then
     say "backup drive ready at $DRIVE"
   else
     run install -d -m 0700 -o root -g root "$DRIVE"
-    say "NOTE: nothing is mounted at $DRIVE, so backups stay off until a drive is. Mount it, then run this again."
+    say "NOTE: nothing is mounted at $DRIVE. The install goes on, and BACKUPS ARE OFF until you mount a drive there and run this again."
   fi
 else
   run install -d -m 0711 -o root -g root "$PARENT"
@@ -274,33 +321,89 @@ else
   ensure_marker
   say "staging backups go to $DRIVE, on the system disk, because staging holds only synthetic data"
 fi
+# The record protects this deployment's paths, node name and UDP port from every later install. With an old-design record present
+# it is written only after that old install has been retired, so the old record is never lost half-way.
+install_record() { run install -d -m 0755 -o root -g root /etc/tiy "$DEPLOY_D"; tiy_record_render | write_file "$DEPLOY_D/$PROJECT" 0644 root:root; }
+[ "$legacy_pending" = 1 ] || install_record
 
 # ---------------------------------------------------------------- 3. baselines for the verification
-step "3. Baselines (kept root-only, only if not already taken)"
-if [ -e "$SERVE_BEFORE" ]; then say "keeping the earlier tailscale serve snapshot"; else
-  # Our own port is removed so the snapshot is "everything that was here before us" even on a re-run.
-  snapshot="$(python3 -I -c '
-import json, sys
-cfg = json.load(open(sys.argv[1])) or {}
-port = sys.argv[2]
-for section in ("TCP", "Web", "AllowFunnel"):
-    if isinstance(cfg.get(section), dict):
-        cfg[section] = {k: v for k, v in cfg[section].items() if k.rsplit(":", 1)[-1] != port}
-        if not cfg[section]: del cfg[section]
-print(json.dumps(cfg, indent=1, sort_keys=True))' "$serve_now" "$PORT")"
-  printf '%s\n' "$snapshot" | write_file "$SERVE_BEFORE" 0600 root:root
-fi
+step "3. Baseline (kept root-only, only if not already taken)"
 if [ -e "$SS_BEFORE" ]; then say "keeping the earlier listening-socket snapshot"; else
   { have ss && ss -ltnH 2>/dev/null | awk '{print $4}' | sort -u || true; } | write_file "$SS_BEFORE" 0600 root:root
 fi
 
-# ---------------------------------------------------------------- 4. release copy
-step "4. Root-owned copy of the code"
+# ---------------------------------------------------------------- 4. this deployment's own tailscale node
+step "4. Own Tailscale node '$TS_HOST' (userspace networking, root-only state, no host interface)"
+ts_unit_file="$TIY_SYSTEMD_DIR/$TS_UNIT.service"
+tiy_ts_unit_render "$tsd_bin" "$TS_UDP" | write_file "$ts_unit_file" 0644 root:root
+was_active=0; { [ "$dry" = 1 ] || ! systemctl is-active --quiet "$TS_UNIT.service" 2>/dev/null; } || was_active=1
+run systemctl daemon-reload || die "systemctl daemon-reload failed."
+if [ "$dry" = 1 ]; then say "DRY-RUN would run: systemctl enable $TS_UNIT.service; systemctl start $TS_UNIT.service (or try-restart it if it is already running, so a changed unit takes effect)"; else
+  [ "$was_active" = 1 ] || ts_started=1
+  systemctl enable "$TS_UNIT.service" >/dev/null 2>&1 || die "could not enable $TS_UNIT.service."
+  if [ "$was_active" = 1 ]; then systemctl try-restart "$TS_UNIT.service" || die "could not restart $TS_UNIT.service."; else systemctl start "$TS_UNIT.service" || die "could not start $TS_UNIT.service (journalctl -u $TS_UNIT)."; fi
+  for _ in $(seq 1 30); do [ -S "$TS_SOCK" ] && tsc status --json >"$tmpd/ts-status.json" 2>/dev/null && tiy_status_state "$tmpd/ts-status.json" >/dev/null && break; sleep 1; done
+  [ -S "$TS_SOCK" ] || die "$TS_UNIT.service did not create its control socket $TS_SOCK (journalctl -u $TS_UNIT)."
+fi
+join_node() {
+  local st state dns out pid=0 waited=0 url="" shown=0 up_args rc=0
+  up_args=(up --hostname="$TS_HOST" --advertise-tags="$TIY_TAG" --accept-dns=false --accept-routes=false --timeout="${login_timeout}s")
+  # No --shields-up: this node exists to receive tailnet connections ("serve"), and shields-up would block them. Exposure is
+  # bounded by the ACL and by the fact that the only thing this node does is serve one unix socket.
+  if [ "$dry" = 1 ]; then
+    if [ -n "$authkey_file" ]; then say "DRY-RUN would run: tailscale --socket=$TS_SOCK ${up_args[*]} --auth-key=file:$authkey_file"
+    else say "DRY-RUN would run: tailscale --socket=$TS_SOCK ${up_args[*]}  (prints the one-time login link once, then waits up to ${login_timeout}s while you open it in a browser)"; fi
+    return 0
+  fi
+  st="$tmpd/ts-status.json"
+  if tsc status --json >"$st" 2>/dev/null && state="$(tiy_status_state "$st")" && [ "$state" = Running ]; then
+    dns="$(tiy_status_dns "$st" || true)"
+    case "$dns" in "$TS_HOST".*) say "the node is already joined as $dns"; return 0 ;; esac
+    die "this deployment's node is already joined as '$dns', not '$TS_HOST'. Nothing was changed. Remove $TS_STATE (after stopping $TS_UNIT) to start over, or use the existing name with --ts-hostname."
+  fi
+  out="$tmpd/up.out"; : >"$out"; chmod 0600 "$out"
+  if [ -n "$authkey_file" ]; then
+    say "joining with the key file (nothing is printed)"
+    timeout "$((login_timeout + 30))" tailscale --socket="$TS_SOCK" "${up_args[@]}" --auth-key="file:$authkey_file" >"$out" 2>&1 || rc=$?
+  else
+    timeout "$((login_timeout + 30))" tailscale --socket="$TS_SOCK" "${up_args[@]}" >"$out" 2>&1 &
+    pid=$!
+    say "waiting for you to approve the node (up to ${login_timeout}s)..."
+    while kill -0 "$pid" 2>/dev/null; do
+      if [ "$shown" = 0 ]; then
+        url="$(tiy_login_url_from_text "$out" || true)"
+        if [ -n "$url" ]; then
+          printf '\n  Open this link ONCE in a browser, signed in as the tailnet owner, and approve the new device "%s":\n\n    %s\n\n' "$TS_HOST" "$url"; shown=1
+        fi
+      fi
+      waited=$((waited + 2)); [ "$waited" -le "$((login_timeout + 20))" ] || break
+      sleep 2
+    done
+    wait "$pid" || rc=$?
+  fi
+  if [ "$rc" != 0 ]; then
+    say "tailscale up did not finish (exit $rc). Its output:"; sed 's/^/    | /' "$out"
+    case "$(cat "$out")" in *tag*) say "If it mentions tags: apply the ACL first (docs/tailscale-acl.md), so $TIY_TAG exists and you own it, then run this again." ;; esac
+    die "the node did not join within ${login_timeout}s or was refused. Nothing is published. Run this again to retry; the unit keeps its state."
+  fi
+  rm -f "${out:?}"
+}
+join_node
+if [ "$dry" = 1 ]; then say "DRY-RUN would then read: tailscale --socket=$TS_SOCK status --json, require state Running, a DNS name starting $TS_HOST. and ending .ts.net, and the tag $TIY_TAG; the public origin is https://<that DNS name> (port 443, no suffix)"
+else
+  tsc status --json >"$tmpd/ts-status.json" || die "could not read this node's status."
+  origin="$(tiy_origin_from_status "$tmpd/ts-status.json" "$TS_HOST")" || die "the node joined but its name is not usable (see above). Nothing is published."
+  tiy_status_has_tag "$tmpd/ts-status.json" "$TIY_TAG" || die "the node does not carry $TIY_TAG, so the ACL cannot recognise it. Apply docs/tailscale-acl.md, remove the device '$TS_HOST' in the admin console and run this again."
+  say "node '$TS_HOST' is Running with tag $TIY_TAG; the app will answer on $origin"
+fi
+
+# ---------------------------------------------------------------- 5. release copy
+step "5. Root-owned copy of the code"
 # The stack is built and run from a copy only root can change, never from a folder another account can write to.
 # Only committed files are used, so what runs is what was reviewed.
 rel="$ROOT/release/$sha"
 if [ -d "$rel" ] && [ -f "$rel/.complete" ]; then say "release $sha already in place"; else
-  run rm -rf "$rel"
+  run rm -rf "${rel:?}"
   run install -d -m 0755 -o root -g root "$rel"
   if [ "$dry" = 1 ]; then say "DRY-RUN would run: copy the staged, verified tree of commit $sha into $rel, then chown -R root:root"; else
     # $REPO is the staged copy made from the exact commit, so this is the same tree that was verified.
@@ -310,8 +413,8 @@ if [ -d "$rel" ] && [ -f "$rel/.complete" ]; then say "release $sha already in p
 fi
 run ln -sfn "$rel" "$RELEASE"
 
-# ---------------------------------------------------------------- 5. env file
-step "5. Environment file (no secrets in it)"
+# ---------------------------------------------------------------- 6. env file
+step "6. Environment file (no secrets in it)"
 render_env() {
   # Rendered from the staged deploy/example.env, so the template is the one reference for what exists.
   sed -e "s|^TIY_VERSION=.*|TIY_VERSION=$sha|" \
@@ -325,10 +428,10 @@ render_env() {
 }
 render_env | write_file "$ENVFILE" 0600 root:root
 
-# ---------------------------------------------------------------- 6. build and start
-step "6. Build and start (neither container gets a network)"
+# ---------------------------------------------------------------- 7. build and start
+step "7. Build and start (neither container gets a network)"
 # An earlier version of this project also ran "proxy" and "net" containers (a Tailscale proxy with its state and key). The
-# new compose file no longer has them, so compose would leave them running as orphans. Retire every container of this
+# compose file no longer has them, so compose would leave them running as orphans. Retire every container of this
 # project that is not app or reader. Volumes are kept (they may hold the old node's state); the node itself must be
 # removed in the Tailscale admin console.
 if [ "$dry" = 1 ]; then
@@ -351,46 +454,9 @@ else
   say "healthy"
 fi
 
-# ---------------------------------------------------------------- 7. nftables
-step "7. Firewall rule: the development account cannot connect to the app over the tailnet interface"
-# One table, rendered from every installed deployment (a record per project in /etc/tiy/deployments.d) plus this run's,
-# so installing one deployment never removes the other's rule and never blocks a port no archive deployment owns. The file is applied
-# by a single nft -f, which is one atomic transaction (the old table is replaced, never absent in between).
-nft_content() { # only ports recorded by installed archive deployments, plus this one
-  { tiy_nft_lines "$DEPLOY_D"; echo "$agent_uid $PORT"; } | tiy_nft_render "$ts_ip4" "$ts_ip6"
-}
-unit_nft() {
-  cat <<UNIT
-[Unit]
-Description=This Is You: keep the development account away from the app's tailnet ports
-After=nftables.service network-pre.target
-Before=tailscaled.service
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/sbin/nft -f $NFT_FILE
-ExecReload=/usr/sbin/nft -f $NFT_FILE
-ExecStop=/usr/sbin/nft delete table inet tiy
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-}
-run install -d -m 0755 -o root -g root /etc/tiy "$DEPLOY_D"
-tiy_record_render "$agent_uid" | write_file "$DEPLOY_D/$PROJECT" 0644 root:root
-nft_content | write_file "$NFT_FILE" 0644 root:root
-unit_nft | write_file "/etc/systemd/system/$NFT_UNIT" 0644 root:root
-if [ "$dry" = 1 ]; then say "DRY-RUN would run: nft -c -f $NFT_FILE (syntax check), systemctl daemon-reload, systemctl enable $NFT_UNIT, systemctl reload-or-restart $NFT_UNIT"; else
-  nft -c -f "$NFT_FILE" || die "the nftables rule did not pass its syntax check. Nothing was applied."
-  systemctl daemon-reload; systemctl enable "$NFT_UNIT" >/dev/null
-  # reload-or-restart: an active unit re-applies the file in place (atomic); only a stopped one is started.
-  systemctl reload-or-restart "$NFT_UNIT"
-fi
-
 # ---------------------------------------------------------------- 7a. backup timer (before publishing)
 step "7a. Daily encrypted backup timer ($UNIT)"
-write_file "/etc/systemd/system/$UNIT.service" 0644 root:root <<UNIT
+write_file "$TIY_SYSTEMD_DIR/$UNIT.service" 0644 root:root <<UNIT
 [Unit]
 Description=This Is You ($mode): encrypted backup to the backup drive
 After=docker.service
@@ -400,7 +466,7 @@ Type=oneshot
 # Fails, and shows in systemctl status, when the drive is not connected. Nothing is written elsewhere.
 ExecStart=/usr/bin/docker compose -p $PROJECT --env-file $ENVFILE -f $RELEASE/compose.yaml --project-directory $RELEASE exec -T app python -m this_is_you backup
 UNIT
-write_file "/etc/systemd/system/$UNIT.timer" 0644 root:root <<UNIT
+write_file "$TIY_SYSTEMD_DIR/$UNIT.timer" 0644 root:root <<UNIT
 [Unit]
 Description=Daily encrypted backup of This Is You ($mode)
 
@@ -414,17 +480,21 @@ Persistent=true
 WantedBy=timers.target
 UNIT
 run systemctl daemon-reload || die "systemctl daemon-reload failed. Nothing was published."
-if [ "$mode" = production ]; then run systemctl enable --now "$UNIT.timer" || die "could not enable the backup timer. Nothing was published."; else say "staging timer installed but not enabled. test-restore.sh makes its own backup."; fi
+case "$(tiy_timer_decision "$mode" "$drive_mounted")" in
+  enable) run systemctl enable --now "$UNIT.timer" || die "could not enable the backup timer. Nothing was published." ;;
+  pending) say "BACKUPS ARE OFF: the timer is installed but NOT enabled because no drive is mounted at $DRIVE. Mount the backup drive there, then run this installer again. (Readiness reports this as PENDING-OWNER.)" ;;
+  staging) say "staging timer installed but not enabled. test-restore.sh makes its own backup." ;;
+esac
 
 # ---------------------------------------------------------------- 7b. local checks, BEFORE anything is published
 step "7b. Local isolation checks before publishing (agent account, containers, outbound denial)"
 report="$REPORTS/readiness-$(date -u +%Y%m%dT%H%M%SZ).txt"
-# One call, so the same environment (root, backup parent, effective port) reaches the checker in every stage.
+# One call, so the same environment (root, backup parent, node name) reaches the checker in every stage.
 verify() { # STAGE: pre or post
-  env TIY_ROOT="$ROOT" TIY_PORT="$PORT" TIY_BACKUP_PARENT="$PARENT" "$HERE/verify-readiness.sh" "--$mode" --agent-user "$agent_user" --stage "$1"
+  env TIY_ROOT="$ROOT" TIY_BACKUP_PARENT="$PARENT" TIY_TS_HOSTNAME="$TS_HOST" TIY_MAIN_SERVE_BEFORE="$([ "$main_snap" = 1 ] && echo "$main_before")" "$HERE/verify-readiness.sh" "--$mode" --agent-user "$agent_user" --stage "$1"
 }
 if [ "$skip_verify" = 1 ]; then say "SKIPPED (--skip-verify). Publishing without the pre-publish checks; the final exit status will be non-zero."
-elif [ "$dry" = 1 ]; then say "DRY-RUN would run: $HERE/verify-readiness.sh --$mode --agent-user $agent_user --stage pre (aborts before publishing if any check fails), saving to $report"; "$HERE/verify-readiness.sh" "--$mode" --stage pre --dry-run | sed 's/^/    | /'
+elif [ "$dry" = 1 ]; then say "DRY-RUN would run: $HERE/verify-readiness.sh --$mode --agent-user $agent_user --stage pre (aborts before publishing if any check fails), saving to $report"; TIY_TS_HOSTNAME="$TS_HOST" "$HERE/verify-readiness.sh" "--$mode" --stage pre --dry-run | sed 's/^/    | /'
 else
   if verify pre | tee "$report"; then pre_rc=0; else pre_rc=${PIPESTATUS[0]}; fi
   chmod 0600 "$report"
@@ -432,56 +502,87 @@ else
 fi
 
 # ---------------------------------------------------------------- 8. publish
-step "8. Publish on the tailnet, port $PORT only (last step that changes state and can fail)"
+step "8. Publish on this deployment's own node, HTTPS 443 only (last step that changes state and can fail)"
 fail_published() { # MSG: undo what this run published if it provably is ours (only that), then stop
-  rollback_publish; die "$* Only a mapping this run provably created was removed (see above); anything else was left as it was."
+  rollback_all; die "$* Only what this run provably created was removed (see above); the host's main Tailscale node was not touched."
 }
+key="${origin#https://}:443"
 current_serve
-cp "$serve_now" "$before_pub"
-state="$(tiy_port_state "$serve_now" "$PORT" "$SOCKET" "$pubkey")"
+state="$(tiy_single_mapping_state "$serve_now" "$SOCKET" "$key")"
+say "this node's serve config: $state"
 case "$state" in
-  conflict) die "tailscale started using port $PORT while this ran. Nothing was published." ;;
+  conflict) die "this deployment's node already has a serve configuration that is not exactly ours. Nothing was published. Look with: tailscale --socket=$TS_SOCK serve status" ;;
   ours) say "already published: $origin (it existed before this run, so a failure below will leave it in place)" ;;
   free)
-    # --bg adds this one mapping. No reset, no replacement of any other mapping, and never funnel.
-    if [ "$dry" = 1 ]; then say "DRY-RUN would run: tailscale serve --bg --https=$PORT unix:$SOCKET"; else
-      tailscale serve --bg --https="$PORT" "unix:$SOCKET" || { manual_off; fail_published "tailscale serve failed, so ownership of port $PORT is uncertain and it was not touched."; }
-      # Ownership is confirmed only by a read-back that shows exactly our host:port, "/" route and socket.
-      if current_serve && [ "$(tiy_port_state "$serve_now" "$PORT" "$SOCKET" "$pubkey")" = ours ]; then created=1
-      else manual_off; fail_published "tailscale serve returned success but the read-back does not show exactly our mapping on port $PORT."; fi
+    # --bg adds this one mapping. This node has no other mappings, and Funnel is never enabled.
+    if [ "$dry" = 1 ]; then say "DRY-RUN would run: tailscale --socket=$TS_SOCK serve --bg --https=443 unix:$SOCKET"; else
+      tsc serve --bg --https=443 "unix:$SOCKET" || { manual_off; fail_published "serve failed, so ownership of the mapping is uncertain and it was not touched."; }
+      # Ownership is confirmed only by a read-back that shows exactly our host:443, "/" route and socket.
+      if current_serve && [ "$(tiy_single_mapping_state "$serve_now" "$SOCKET" "$key")" = ours ]; then created=1
+      else manual_off; fail_published "serve returned success but the read-back does not show exactly our mapping."; fi
     fi ;;
 esac
 if [ "$dry" = 0 ]; then
-  # Read it back: exactly our one mapping on this port, nothing else changed, and Funnel off.
   current_serve
-  cp "$serve_now" "$REPORTS/serve-after-publish.json"; cp "$before_pub" "$REPORTS/serve-before-publish.json"; chmod 0600 "$REPORTS"/serve-*-publish.json
-  [ "$(tiy_port_state "$serve_now" "$PORT" "$SOCKET" "$pubkey")" = ours ] || fail_published "after publishing, port $PORT is not mapped (HTTPS, on $pubkey, no foreground override) to exactly $SOCKET (check failed: serve read-back)."
-  say "port $PORT maps to exactly $SOCKET on $pubkey over HTTPS"
-  if [ "$state" = free ] && ! changes="$(tiy_serve_unchanged "$before_pub" "$serve_now" "$PORT")"; then fail_published "publishing changed other mappings (check failed: serve unchanged): $(echo $changes)."; fi
-  [ "$(tiy_funnel_state "$serve_now" "$PORT")" = off ] || fail_published "Funnel is on for port $PORT (check failed: funnel off)."
-  say "funnel is off for port $PORT"
+  cp "$serve_now" "$REPORTS/serve-after-publish.json"; chmod 0600 "$REPORTS/serve-after-publish.json"
+  [ "$(tiy_single_mapping_state "$serve_now" "$SOCKET" "$key")" = ours ] || fail_published "after publishing, the node does not map HTTPS 443 on $key to exactly $SOCKET (check failed: serve read-back)."
+  say "$key maps to exactly $SOCKET over HTTPS, and nothing else is mapped on this node"
+  [ "$(tiy_funnel_any "$serve_now")" = off ] || fail_published "Funnel is on for this node (check failed: funnel off)."
+  say "funnel is off"
+  if [ "$main_snap" = 1 ]; then
+    if tailscale serve status --json >"$main_after" 2>/dev/null && tiy_serve_equal "$main_before" "$main_after"; then say "the host's main node serve config is identical to the snapshot taken before the install"
+    else fail_published "the host's main node serve config differs from the snapshot taken before the install, or could not be read (check failed: main node unchanged)."; fi
+  fi
 else
-  say "DRY-RUN would then read tailscale serve status again and require exactly one mapping $PORT -> $SOCKET with Funnel off, with every earlier mapping unchanged (before/after JSON saved under $REPORTS)"
+  say "DRY-RUN would then read this node's serve status again and require exactly one mapping $key -> $SOCKET with Funnel off, and the host's main node serve config equal to its snapshot"
 fi
 
-# ---------------------------------------------------------------- 10. verification
-step "10. Verification after publishing (mapping, listeners, the app's own probes)"
+# ---------------------------------------------------------------- 9. verification
+step "9. Verification after publishing (mapping, listeners, the app's own probes)"
 exit_code=0
 if [ "$skip_verify" = 1 ]; then say "skipped (--skip-verify)"; exit_code=4; publish_done=1
-elif [ "$dry" = 1 ]; then say "DRY-RUN would run: $HERE/verify-readiness.sh --$mode --agent-user $agent_user --stage post, appending to $report. If it fails, roll back only a mapping created by this run and exit non-zero naming the failed checks."; "$HERE/verify-readiness.sh" "--$mode" --stage post --dry-run | sed 's/^/    | /'
+elif [ "$dry" = 1 ]; then say "DRY-RUN would run: $HERE/verify-readiness.sh --$mode --agent-user $agent_user --stage post, appending to $report. If it fails, roll back only what this run created and exit non-zero naming the failed checks. Things only the owner's ACL decides are PENDING-OWNER, never FAIL."; TIY_TS_HOSTNAME="$TS_HOST" "$HERE/verify-readiness.sh" "--$mode" --stage post --dry-run | sed 's/^/    | /'
 else
   if verify post | tee -a "$report"; then rc=0; else rc=${PIPESTATUS[0]}; fi
   chmod 0600 "$report"; say "report saved: $report"
   if [ "$rc" != 0 ]; then
     exit_code=1
     say "READINESS FAILED. These checks failed (names only):"; grep '^FAIL' "$report" | sed 's/^/  /' || true
-    rollback_publish
+    rollback_all
     say "Fix the failures and run this again."
   else publish_done=1; fi
 fi
+
+# ---------------------------------------------------------------- 10. retire the old design (only after the new one is verified)
+if [ "$legacy_pending" = 1 ]; then
+  step "10. Retire the old host-node publishing (exact match checked in preflight; checked again now)"
+  if [ "$dry" = 1 ]; then
+    say "DRY-RUN would run, after re-reading the host node's serve config and requiring the same exact match: tailscale serve --https=$legacy_port off (removes only that mapping); then require the host config to equal the snapshot minus that port;"
+    say "DRY-RUN would run: systemctl disable --now $NFT_UNIT; nft delete table inet tiy; remove $NFT_FILE and $TIY_SYSTEMD_DIR/$NFT_UNIT; systemctl daemon-reload; rewrite $legacy_rec as the new record"
+  elif [ "$exit_code" != 0 ]; then
+    say "NOT retired: the new install is not verified. The old mapping, firewall rule and record are untouched. Fix the failures, then run again with --retire-legacy-host-mapping."
+  else
+    if tailscale serve status --json >"$main_after" 2>/dev/null && tiy_serve_json_ok "$main_after" && out="$(tiy_legacy_mapping_check "$main_after" "$legacy_port" "$SOCKET" "$main_dns:$legacy_port")" \
+       && tiy_legacy_nft_matches "$NFT_FILE" "$legacy_uid" "$legacy_port" "$main_ip4" "$main_ip6"; then
+      tailscale serve --https="$legacy_port" off || { legacy_manual; die "'tailscale serve --https=$legacy_port off' failed. Check: tailscale serve status"; }
+      if tailscale serve status --json >"$tmpd/main-final.json" 2>/dev/null && [ "$(tiy_serve_without_port "$main_before" "$legacy_port")" = "$(tiy_serve_without_port "$tmpd/main-final.json" 0)" ]; then
+        say "removed host:$legacy_port; the host node's other serve config is unchanged"
+      else say "WARNING: the host node's serve config differs from the snapshot minus port $legacy_port. Check: tailscale serve status"; exit_code=1; fi
+      systemctl disable --now "$NFT_UNIT" >/dev/null 2>&1 || true
+      if nft list table inet tiy >/dev/null 2>&1; then nft delete table inet tiy || say "WARNING: could not delete table inet tiy; do it by hand: nft delete table inet tiy"; fi
+      rm -f "${NFT_FILE:?}" "${TIY_SYSTEMD_DIR:?}/${NFT_UNIT:?}"; systemctl daemon-reload
+      install_record
+      say "retired the old mapping, the firewall table and unit, and replaced the old record"
+    else
+      echo "REFUSED: the old design no longer matches exactly what would be removed (${out:-see the firewall file}). The new install is in place; the old parts were left as they are." >&2; legacy_manual
+      install_record   # the new record is still needed to protect this deployment; the old facts stay in the files for manual cleanup
+      exit_code=1
+    fi
+  fi
+fi
 if [ "$dry" = 1 ]; then
   say ""
-  say "DRY-RUN order: accounts, directories, baselines, release, env file, compose build and up, firewall record and rules, backup timer, pre-publish readiness, THEN tailscale serve, read-back, post-publish readiness (rollback of this run's own mapping on failure)."
+  say "DRY-RUN order: accounts, directories, own tailscaled unit and join (login link or key file), release, env file, compose build and up, backup units (timer only if the drive is mounted), pre-publish readiness, THEN serve on the own node, read-back, post-publish readiness (rollback of only what this run created on failure), then the optional legacy retire."
 fi
 
 # ---------------------------------------------------------------- next steps
@@ -491,9 +592,10 @@ cat <<NEXT
        sudo docker compose -p $PROJECT --env-file $ENVFILE -f $RELEASE/compose.yaml exec app python -m this_is_you set-passphrase
   2. Set the backup passphrase (write it down somewhere that is not this machine):
        sudo docker compose -p $PROJECT --env-file $ENVFILE -f $RELEASE/compose.yaml exec app python -m this_is_you backup-key set
-  3. Paste deploy/tailscale-acl-snippet.json into the Tailscale admin console (only the owner can). See docs/deployment.md.
-  4. Open $origin from the authorized devices.
+  3. Make sure the ACL from docs/tailscale-acl.md is applied (it decides who can reach $TS_HOST).
+  4. Open $origin from an authorized device, and sign in.
 NEXT
+if [ "$mode" = production ] && [ "$drive_mounted" = 0 ]; then say "  5. BACKUPS ARE OFF until you mount a drive at $DRIVE and run this installer again."; fi
 [ "$dry" = 1 ] && say "Dry run finished. Nothing was changed."
 [ "$exit_code" = 0 ] || say "EXIT $exit_code: the installation is not verified."
 exit "$exit_code"
