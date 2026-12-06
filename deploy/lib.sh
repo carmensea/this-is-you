@@ -95,8 +95,11 @@ tiy_configure() {
 TIY_DEPLOY_D="${TIY_DEPLOY_D:-/etc/tiy/deployments.d}"
 TIY_SYSTEMD_DIR="${TIY_SYSTEMD_DIR:-/etc/systemd/system}"
 
-# tiy_authkey_file_ok FILE OWNER_UID: the unattended-join key file must be an absolute path to a non-empty regular file (not a
-# symlink), owned by OWNER_UID (root) and with no group or other permission bits. Says why on stderr. Never prints its content.
+# tiy_authkey_file_ok FILE OWNER_UID [CEILING]: the unattended-join key file must be an absolute path to a non-empty regular file (not a
+# symlink), owned by OWNER_UID (root) and with no group or other permission bits, AND every ancestor directory must be a real
+# directory owned by OWNER_UID or root and not writable by group or others (tiy_verify_ancestors; CEILING is for tests). Otherwise
+# the development account could swap a directory entry between this check and the moment tailscale reopens the path.
+# Says why on stderr. Never prints its content.
 tiy_authkey_file_ok() {
   local f="$1" u m
   case "$f" in /*) ;; *) echo "TIY_TS_AUTHKEY_FILE must be an absolute path" >&2; return 1 ;; esac
@@ -105,6 +108,7 @@ tiy_authkey_file_ok() {
   read -r u m < <(stat -c '%u %a' "$f")
   [ "$u" = "$2" ] || { echo "TIY_TS_AUTHKEY_FILE must be owned by uid $2 (it is owned by $u): $f" >&2; return 1; }
   [ $(( 8#$m & 8#077 )) = 0 ] || { echo "TIY_TS_AUTHKEY_FILE must not be readable by group or others (mode $m): $f" >&2; return 1; }
+  tiy_verify_ancestors "$(dirname "$f")" "$2" "${3:-}" || { echo "TIY_TS_AUTHKEY_FILE has an untrusted directory above it (see above). Keep the key under the root-only secrets directory of the deployment." >&2; return 1; }
 }
 
 # tsc ARGS: the tailscale CLI aimed at THIS deployment's own node (never the host's main node).
@@ -153,15 +157,39 @@ tiy_status_dns() { tiy_status_field "$1" 'd["Self"]["DNSName"].rstrip(".")'; }
 # Succeeds when the node carries TAG (nodes that joined with --advertise-tags list their tags under Self).
 tiy_status_has_tag() { tiy_status_field "$1" '("yes" if "'"$2"'" in (d["Self"].get("Tags") or []) else None)' >/dev/null; }
 
-# tiy_origin_from_status FILE HOSTNAME: prints https://DNSNAME for the node's own name, port 443 (no port suffix). Fails, saying
-# why on stderr, unless the node is Running and its first DNS label is exactly HOSTNAME (Tailscale appends -1 when the name is
-# taken by another device, which would silently change the origin) and the name ends in .ts.net.
+# tiy_fqdn_valid NAME: a lower-case DNS name of two or more labels (letters, digits, hyphens), at most 253 characters.
+tiy_fqdn_valid() {
+  [ "${#1}" -le 253 ] && [[ "${1:-}" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]
+}
+
+# tiy_tailnet_suffix_from_status FILE: prints the tailnet DNS suffix (for example tail-example.ts.net) of the node that wrote FILE
+# (the host's main node, read-only): Self.DNSName minus its first label. If the status also carries MagicDNSSuffix it must agree.
+# Fails unless the node is Running, the suffix is a valid name ending in .ts.net.
+tiy_tailnet_suffix_from_status() {
+  local state dns suf magic
+  state="$(tiy_status_state "$1")" && [ "$state" = Running ] || { echo "the host's main node is not Running, so its tailnet cannot be read" >&2; return 1; }
+  dns="$(tiy_status_dns "$1")" || { echo "the host's main node has no DNS name" >&2; return 1; }
+  suf="${dns#*.}"
+  [ "$suf" != "$dns" ] && tiy_fqdn_valid "$suf" && case "$suf" in *.ts.net) ;; *) false ;; esac || { echo "unusable tailnet suffix '$suf'" >&2; return 1; }
+  magic="$(tiy_status_field "$1" 'd.get("MagicDNSSuffix") or None' 2>/dev/null || true)"
+  magic="${magic%.}"
+  if [ -n "$magic" ] && [ "$magic" != "$suf" ]; then echo "the host node's MagicDNSSuffix '$magic' disagrees with its DNS name suffix '$suf'" >&2; return 1; fi
+  printf '%s\n' "$suf"
+}
+
+# tiy_origin_from_status FILE HOSTNAME SUFFIX: prints https://DNSNAME for the node's own name, port 443 (no port suffix). Fails, saying
+# why on stderr, unless the node is Running and its name is EXACTLY HOSTNAME.SUFFIX (SUFFIX is the expected tailnet suffix read from
+# the host's main node; a node that joined another tailnet, or that Tailscale renamed with -1, is refused) and the whole name is
+# a valid lower-case FQDN ending in .ts.net. SUFFIX is required: without it nothing is accepted.
 tiy_origin_from_status() {
-  local state dns
+  local state dns want="$2.${3:-}"
+  [ -n "${3:-}" ] || { echo "no expected tailnet suffix given" >&2; return 1; }
   state="$(tiy_status_state "$1")" || { echo "cannot read the node status" >&2; return 1; }
   [ "$state" = Running ] || { echo "the node is not Running (state: $state)" >&2; return 1; }
   dns="$(tiy_status_dns "$1")" || { echo "the node status has no DNS name (is MagicDNS on for the tailnet?)" >&2; return 1; }
-  case "$dns" in "$2".*.ts.net) ;; *) echo "the node's name is '$dns', not $2.<tailnet>.ts.net. Another device probably holds the name '$2': remove it in the admin console, or choose another with --ts-hostname." >&2; return 1 ;; esac
+  tiy_fqdn_valid "$dns" || { echo "the node's name is not a valid DNS name" >&2; return 1; }
+  case "$dns" in *.ts.net) ;; *) echo "the node's name '$dns' does not end in .ts.net" >&2; return 1 ;; esac
+  [ "$dns" = "$want" ] || { echo "the node's name is '$dns', not $want. Either it joined a different tailnet than this host's (check the auth key or the account you approved with), or another device holds the name '$2' (remove it in the admin console, or choose another with --ts-hostname)." >&2; return 1; }
   printf 'https://%s\n' "$dns"
 }
 
@@ -171,7 +199,7 @@ tiy_login_url_from_text() {
 }
 
 # tiy_timer_decision MODE MOUNTED(0|1): what to do with the backup timer. enable | pending (production, no drive mounted) | staging.
-tiy_timer_decision() {
+tiy_timer_decision() {   # (a pending or staging result also means: disable a timer an earlier run enabled)
   case "$1:$2" in production:1) echo enable ;; production:*) echo pending ;; *) echo staging ;; esac
 }
 
@@ -502,6 +530,37 @@ tiy_legacy_nft_matches() {
   local f="$1" u="$2" p="$3" ip4="$4" ip6="$5" cand
   for cand in "$ip6" ""; do
     if printf '%s %s\n' "$u" "$p" | tiy_nft_render "$ip4" "$cand" | cmp -s - "$f"; then return 0; fi
+  done
+  return 1
+}
+
+# tiy_nft_canon: stdin is either an nft file as the old installer rendered it or `nft list table inet tiy` output; stdout is one
+# normalized line, so the two can be compared. Counter values, whitespace, the "table"/"delete table" preamble lines, comments,
+# "priority 0" versus "priority filter" and one-element port sets are normalized; nothing else is.
+tiy_nft_canon() {
+  python3 -I -c '
+import re, sys
+lines = [l for l in sys.stdin.read().splitlines() if l.strip() and not l.lstrip().startswith("#")
+         and l.strip() not in ("table inet tiy", "delete table inet tiy")]
+t = " ".join(lines)
+t = re.sub(r"([{};,])", r" \1 ", t)
+t = re.sub(r"\s+", " ", t).strip()
+t = re.sub(r"packets \d+ bytes \d+", "", t)
+t = re.sub(r"priority (0|filter)", "priority filter", t)
+t = re.sub(r"dport \{ (\d+) \}", r"dport \1", t)
+print(re.sub(r"\s+", " ", t).strip())'
+}
+
+# tiy_legacy_nft_live_matches LIVEFILE UID PORT IP4 IP6: succeeds only if LIVEFILE (saved `nft list table inet tiy`) holds exactly the
+# rules the old installer would have rendered for this one deployment (with or without the IPv6 rule), and nothing else: an extra
+# rule an administrator added live, or a missing one, makes it fail.
+tiy_legacy_nft_live_matches() {
+  local live="$1" u="$2" p="$3" ip4="$4" ip6="$5" cand want have
+  have="$(tiy_nft_canon <"$live")" || return 1
+  [ -n "$have" ] || return 1
+  for cand in "$ip6" ""; do
+    want="$(printf '%s %s\n' "$u" "$p" | tiy_nft_render "$ip4" "$cand" | tiy_nft_canon)"
+    [ "$have" != "$want" ] || return 0
   done
   return 1
 }

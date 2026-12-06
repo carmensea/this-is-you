@@ -43,6 +43,15 @@ overlap() {
 PROT_NAMES=(archive-root backup-parent tailscale-state)
 PROT_PATHS=("$(rp "$ARCHIVE")" "$(rp "$BACKUP")" "$(rp "$TSSTATE")")
 if [ -n "$STAGING" ]; then PROT_NAMES+=(staging-root); PROT_PATHS+=("$(rp "$STAGING")"); fi
+# Users are probed only on the PROTECTED CHILDREN. The archive root and the backup parent are mode 0711 on purpose (the app must be
+# able to traverse them, nothing can list them), so being able to enter them is expected and not a finding.
+PROBE_NAMES=(); PROBE_PATHS=()
+probe_add() { PROBE_NAMES+=("$1"); PROBE_PATHS+=("$(rp "$2")"); }
+for r in "archive:$ARCHIVE" ${STAGING:+"staging:$STAGING"}; do
+  for c in data run secrets reports tailscale; do probe_add "${r%%:*}-$c" "${r#*:}/$c"; done
+done
+probe_add "backup-drive" "$BACKUP/backup-drive"
+probe_add "tailscale-state" "$TSSTATE"
 
 WORK="$(mktemp -d)" || exit 2
 trap 'rm -rf "$WORK"' EXIT
@@ -111,7 +120,13 @@ done < "$WORK/mounts.raw"
 
 # ---- 3. Share paths -------------------------------------------------------------------------
 declare -A SPATH   # label -> realpath
-add_path() { [ -n "$2" ] && SPATH["$1"]="$(rp "$2")"; }
+add_path() {
+  [ -n "$2" ] || return 0
+  # Samba expands %u, %U, %S, %H, %m, %I, %a, %g, %G, %h, %L, %M, %R, %T, %v... per client, so the real directory can differ per
+  # connection. The literal path cannot be proven disjoint from the archive, so this is a FAIL until the owner removes the substitution.
+  case "$2" in *%*) fail "$1 path '$2' contains a Samba substitution (%...): it can expand to a different directory per client, so it cannot be proven disjoint from the archive. Use a fixed path."; return 0 ;; esac
+  SPATH["$1"]="$(rp "$2")"
+}
 for s in $SHARES; do
   p="$(val "$s" path)"
   case "$s" in
@@ -163,7 +178,7 @@ for label in "${!SPATH[@]}"; do
   done < "$MOUNTS"
   [ "$bad" -eq 0 ] && pass "$label path $sp is disjoint from the archive, staging, backup and Tailscale state paths (mounts followed)"
 done
-[ "${#SPATH[@]}" -eq 0 ] && pass "no Samba share paths configured"
+[ "${#SPATH[@]}" -eq 0 ] && [ "$FAILS" -eq 0 ] && pass "no Samba share paths configured"
 # a protected dir that is itself a mount target of something else is visible above; also note fs types
 if [ -z "$FIX" ] && ! command -v findmnt >/dev/null 2>&1; then :; fi
 
@@ -211,19 +226,21 @@ else
     note "Samba users (names only): $(printf '%s' "$users" | tr '\n' ' ')"
     ok=1
     for u in $users; do
-      for i in "${!PROT_PATHS[@]}"; do
-        d="${PROT_PATHS[$i]}"
+      for i in "${!PROBE_PATHS[@]}"; do
+        d="${PROBE_PATHS[$i]}"
         [ -e "$d" ] || [ -n "$FIX" ] || continue
         rd=0
-        if [ -n "$FIX" ]; then grep -qx "$u" "$FIX/readable.txt" 2>/dev/null && rd=1
+        # Fixture: a line "USER" means that user can reach every probed child; "USER PATH" only that exact path.
+        if [ -n "$FIX" ]; then grep -qxE "$u|$u $d" "$FIX/readable.txt" 2>/dev/null && rd=1
         elif command -v runuser >/dev/null 2>&1; then
           runuser -u "$u" -- test -r "$d" 2>/dev/null && rd=1
+          runuser -u "$u" -- test -w "$d" 2>/dev/null && rd=1
           runuser -u "$u" -- test -x "$d" 2>/dev/null && rd=1
         else note "runuser not available: cannot test $u"; fi
-        if [ "$rd" -eq 1 ]; then fail "Samba user $u can read/enter ${PROT_NAMES[$i]} $d"; ok=0; fi
+        if [ "$rd" -eq 1 ]; then fail "Samba user $u can read, write or enter ${PROBE_NAMES[$i]} $d"; ok=0; fi
       done
     done
-    [ "$ok" -eq 1 ] && pass "no listed Samba user can read or enter the archive, staging, backup or Tailscale state directories"
+    [ "$ok" -eq 1 ] && pass "no listed Samba user can read, write or enter the protected children (data, run, secrets, reports, tailscale, backup drive, Tailscale state); the 0711 archive root and backup parent are not probed"
   else
     pass "no Samba users configured (pdbedit list empty)"
   fi

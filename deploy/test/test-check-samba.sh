@@ -22,6 +22,11 @@ conf forceroot "[pub]\n\tpath = $T/pub\n\tforce user = root\n\tread only = Yes\n
 conf wide "[pub]\n\tpath = $T/pub\n\twide links = Yes\n\tread only = Yes\n"
 conf symlink "[pub]\n\tpath = $T/pub\n\tfollow symlinks = Yes\n\tread only = Yes\n"
 conf readable "$safe"; echo alice > "$T/fx-readable/readable.txt"
+# 0711 archive root and backup parent: Samba user may traverse them (intended) but reads no protected child -> PASS
+conf parent0711 "$safe"; printf 'alice %s\nalice %s\n' "$T/archive" "$T/backups" > "$T/fx-parent0711/readable.txt"
+# a Samba user that CAN read the data directory -> FAIL
+conf readdata "$safe"; printf 'alice %s\n' "$T/archive/data" > "$T/fx-readdata/readable.txt"
+conf subst "[pub]\n\tpath = $T/%%u\n\tguest ok = No\n\tread only = Yes\n"
 conf docker "[pub]\n\tpath = $T/pub\n\tread only = No\n"; echo alice > "$T/fx-docker/docker-group.txt"
 
 run() {  # name expect(pass|fail) [grep-pattern]
@@ -42,6 +47,9 @@ run forceroot fail "force user = root"
 run wide fail "wide links = Yes"
 run symlink pass "^WARN.*follow symlinks"
 run readable fail "Samba user alice can read"
+run parent0711 pass "^PASS.*protected children"
+run readdata fail "Samba user alice can read, write or enter archive-data"
+run subst fail "Samba substitution"
 run docker fail "docker-group member alice"
 
 # Unprivileged, no Samba or no access: must exit 0 without PASS claims about unchecked things

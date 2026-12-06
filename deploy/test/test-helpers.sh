@@ -73,13 +73,40 @@ J
 cat >"$tmp/notag.json" <<'J'
 {"BackendState":"Running","Self":{"DNSName":"archive.tail-example.ts.net.","TailscaleIPs":["100.64.0.9"]}}
 J
-eq "origin: bare https name, no port" "$(tiy_origin_from_status "$tmp/run.json" archive)" "https://archive.tail-example.ts.net"
-t "origin: not Running refused" 1 tiy_origin_from_status "$tmp/login.json" archive
-t "origin: name clash (-1) refused" 1 tiy_origin_from_status "$tmp/clash.json" archive
-t "origin: other hostname refused" 1 tiy_origin_from_status "$tmp/run.json" archive-staging
-t "origin: prefix is not a label match" 1 tiy_origin_from_status "$tmp/run.json" arch
-t "origin: junk status refused" 1 tiy_origin_from_status "$tmp/junk-none.json" archive
-eq "origin: has no port suffix" "$(tiy_origin_from_status "$tmp/run.json" archive | grep -c ':[0-9]*$' )" 0
+eq "origin: bare https name, no port" "$(tiy_origin_from_status "$tmp/run.json" archive tail-example.ts.net)" "https://archive.tail-example.ts.net"
+t "origin: not Running refused" 1 tiy_origin_from_status "$tmp/login.json" archive tail-example.ts.net
+t "origin: name clash (-1) refused" 1 tiy_origin_from_status "$tmp/clash.json" archive tail-example.ts.net
+t "origin: other hostname refused" 1 tiy_origin_from_status "$tmp/run.json" archive-staging tail-example.ts.net
+t "origin: prefix is not a label match" 1 tiy_origin_from_status "$tmp/run.json" arch tail-example.ts.net
+t "origin: junk status refused" 1 tiy_origin_from_status "$tmp/junk-none.json" archive tail-example.ts.net
+cat >"$tmp/other.json" <<'J'
+{"BackendState":"Running","Self":{"DNSName":"archive.other-tailnet.ts.net.","TailscaleIPs":["100.64.0.9"],"Tags":["tag:archive"]}}
+J
+cat >"$tmp/badchars.json" <<'J'
+{"BackendState":"Running","Self":{"DNSName":"archive.tail-example.ts.net.evil_x.ts.net.","TailscaleIPs":["100.64.0.9"]}}
+J
+cat >"$tmp/main.json" <<'J'
+{"BackendState":"Running","MagicDNSSuffix":"tail-example.ts.net","Self":{"DNSName":"voyager.tail-example.ts.net.","TailscaleIPs":["100.64.0.10"]}}
+J
+cat >"$tmp/main-bad.json" <<'J'
+{"BackendState":"Running","MagicDNSSuffix":"other-tailnet.ts.net","Self":{"DNSName":"voyager.tail-example.ts.net.","TailscaleIPs":["100.64.0.10"]}}
+J
+cat >"$tmp/main-down.json" <<'J'
+{"BackendState":"Stopped","Self":{"DNSName":"voyager.tail-example.ts.net.","TailscaleIPs":[]}}
+J
+eq "suffix: read from the main node" "$(tiy_tailnet_suffix_from_status "$tmp/main.json")" tail-example.ts.net
+t "suffix: MagicDNSSuffix disagreement refused" 1 tiy_tailnet_suffix_from_status "$tmp/main-bad.json"
+t "suffix: main node not running refused" 1 tiy_tailnet_suffix_from_status "$tmp/main-down.json"
+t "origin: node of another tailnet refused" 1 tiy_origin_from_status "$tmp/other.json" archive tail-example.ts.net
+t "origin: same name, expected suffix of the other tailnet, accepted only there" 0 tiy_origin_from_status "$tmp/other.json" archive other-tailnet.ts.net
+t "origin: no expected suffix refused" 1 tiy_origin_from_status "$tmp/run.json" archive
+t "origin: invalid FQDN charset refused" 1 tiy_origin_from_status "$tmp/badchars.json" archive tail-example.ts.net
+t "origin: suffix is not a prefix match (evil.tail-example.ts.net)" 1 tiy_origin_from_status "$tmp/run.json" archive evil.tail-example.ts.net
+t "fqdn: ok" 0 tiy_fqdn_valid archive.tail-example.ts.net
+t "fqdn: underscore refused" 1 tiy_fqdn_valid arch_ive.tail-example.ts.net
+t "fqdn: single label refused" 1 tiy_fqdn_valid archive
+t "fqdn: empty label refused" 1 tiy_fqdn_valid archive..ts.net
+eq "origin: has no port suffix" "$(tiy_origin_from_status "$tmp/run.json" archive tail-example.ts.net | grep -c ':[0-9]*$' )" 0
 eq "status ip4" "$(tiy_status_ip4 "$tmp/run.json")" 100.64.0.9
 eq "status state" "$(tiy_status_state "$tmp/login.json")" NeedsLogin
 eq "status auth url" "$(tiy_status_authurl "$tmp/login.json")" "https://login.tailscale.com/a/abc123XYZ"
@@ -106,13 +133,43 @@ eq "unit never mentions the host node's port" "$(printf '%s\n' "$unit" | grep -c
 # --- auth key file rules (the key itself is never read here)
 : >"$tmp/key-empty"; echo secret >"$tmp/key-ok"; chmod 600 "$tmp/key-ok" "$tmp/key-empty"; echo secret >"$tmp/key-open"; chmod 644 "$tmp/key-open"
 ln -s "$tmp/key-ok" "$tmp/key-link"
-t "authkey: good file" 0 tiy_authkey_file_ok "$tmp/key-ok" "$(id -u)"
-t "authkey: empty refused" 1 tiy_authkey_file_ok "$tmp/key-empty" "$(id -u)"
-t "authkey: group/other readable refused" 1 tiy_authkey_file_ok "$tmp/key-open" "$(id -u)"
-t "authkey: symlink refused" 1 tiy_authkey_file_ok "$tmp/key-link" "$(id -u)"
-t "authkey: wrong owner refused" 1 tiy_authkey_file_ok "$tmp/key-ok" 4242
-t "authkey: relative refused" 1 tiy_authkey_file_ok key-ok "$(id -u)"
-eq "authkey: content never printed" "$(tiy_authkey_file_ok "$tmp/key-open" "$(id -u)" 2>&1 | grep -c secret)" 0
+ceil="$(dirname "$tmp")"   # the test directory is 0700 and ours; /tmp above it is not, so checking stops below it
+mkdir -p "$tmp/open-dir" "$tmp/real-dir"; chmod 777 "$tmp/open-dir"; chmod 700 "$tmp/real-dir"
+echo secret >"$tmp/open-dir/key"; chmod 600 "$tmp/open-dir/key"; echo secret >"$tmp/real-dir/key"; chmod 600 "$tmp/real-dir/key"
+ln -s "$tmp/real-dir" "$tmp/link-dir"
+t "authkey: good file" 0 tiy_authkey_file_ok "$tmp/key-ok" "$(id -u)" "$ceil"
+t "authkey: key in a group/other-writable directory refused" 1 tiy_authkey_file_ok "$tmp/open-dir/key" "$(id -u)" "$ceil"
+t "authkey: key reached through a symlinked directory refused" 1 tiy_authkey_file_ok "$tmp/link-dir/key" "$(id -u)" "$ceil"
+t "authkey: key in a private directory accepted" 0 tiy_authkey_file_ok "$tmp/real-dir/key" "$(id -u)" "$ceil"
+t "authkey: empty refused" 1 tiy_authkey_file_ok "$tmp/key-empty" "$(id -u)" "$ceil"
+t "authkey: group/other readable refused" 1 tiy_authkey_file_ok "$tmp/key-open" "$(id -u)" "$ceil"
+t "authkey: symlink refused" 1 tiy_authkey_file_ok "$tmp/key-link" "$(id -u)" "$ceil"
+t "authkey: wrong owner refused" 1 tiy_authkey_file_ok "$tmp/key-ok" 4242 "$ceil"
+t "authkey: relative refused" 1 tiy_authkey_file_ok key-ok "$(id -u)" "$ceil"
+eq "authkey: content never printed" "$(tiy_authkey_file_ok "$tmp/key-open" "$(id -u)" "$ceil" 2>&1 | grep -c secret)" 0
+
+# --- legacy firewall: the LIVE table must equal what the old installer rendered
+mkdir -p "$tmp/nft"
+printf '1001 8451\n' | tiy_nft_render 100.64.0.10 fd7a:115c:a1e0::a >"$tmp/nft/file.nft"
+cat >"$tmp/nft/live-ok.txt" <<'J'
+table inet tiy {
+	chain output {
+		type filter hook output priority filter; policy accept;
+		meta skuid 1001 ip daddr 100.64.0.10 tcp dport 8451 counter packets 3 bytes 180 drop comment "no development-agent access to the app"
+		meta skuid 1001 ip6 daddr fd7a:115c:a1e0::a tcp dport 8451 counter packets 0 bytes 0 drop comment "no development-agent access to the app"
+	}
+}
+J
+sed '/ip6 daddr/d' "$tmp/nft/live-ok.txt" >"$tmp/nft/live-v4.txt"
+sed 's|^\t\tmeta skuid 1001 ip daddr.*|&\n\t\ttcp dport 22 drop|' "$tmp/nft/live-ok.txt" >"$tmp/nft/live-extra.txt"
+sed 's/8451/8452/' "$tmp/nft/live-ok.txt" >"$tmp/nft/live-port.txt"
+: >"$tmp/nft/live-empty.txt"
+t "nft live: identical (counters differ) accepted" 0 tiy_legacy_nft_live_matches "$tmp/nft/live-ok.txt" 1001 8451 100.64.0.10 fd7a:115c:a1e0::a
+t "nft live: IPv4-only form accepted" 0 tiy_legacy_nft_live_matches "$tmp/nft/live-v4.txt" 1001 8451 100.64.0.10 fd7a:115c:a1e0::a
+t "nft live: an extra hand-added rule refused" 1 tiy_legacy_nft_live_matches "$tmp/nft/live-extra.txt" 1001 8451 100.64.0.10 fd7a:115c:a1e0::a
+t "nft live: another port refused" 1 tiy_legacy_nft_live_matches "$tmp/nft/live-port.txt" 1001 8451 100.64.0.10 fd7a:115c:a1e0::a
+t "nft live: empty listing refused" 1 tiy_legacy_nft_live_matches "$tmp/nft/live-empty.txt" 1001 8451 100.64.0.10 fd7a:115c:a1e0::a
+eq "nft canon: rendered file equals the live form" "$(tiy_nft_canon <"$tmp/nft/file.nft")" "$(tiy_nft_canon <"$tmp/nft/live-ok.txt")"
 
 # --- timer decision and the verdict words (backups pending, ACL-dependent checks)
 eq "timer: production with drive enables" "$(tiy_timer_decision production 1)" enable

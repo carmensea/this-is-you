@@ -189,6 +189,14 @@ main_snap=0
 if have tailscale && tailscale serve status --json >"$main_before" 2>/dev/null && tiy_serve_json_ok "$main_before"; then main_snap=1; say "saved the host node's serve config (read-only) to compare after the install"
 else say "NOTE could not read the host node's serve config here, so 'unchanged' cannot be proven by this run."; fi
 
+# The expected tailnet: the suffix of the host's MAIN node (read-only). The new node must join exactly this tailnet, or an auth key
+# or login from another tailnet would register a name that looks right and the app would trust and publish it.
+expected_suffix=""
+if have tailscale && tailscale status --json >"$tmpd/main-status.json" 2>/dev/null && expected_suffix="$(tiy_tailnet_suffix_from_status "$tmpd/main-status.json" 2>"$tmpd/suffix.err")"; then
+  say "expected tailnet (from the host's main node, read-only): $expected_suffix"
+elif [ "$dry" = 1 ]; then expected_suffix="<tailnet>.ts.net"; say "NOTE the host's main node status could not be read here; a real run needs it (the new node's name must be $TS_HOST.<the host's tailnet suffix> exactly)."
+else cat "$tmpd/suffix.err" >&2 2>/dev/null || true; die "cannot read the host's main Tailscale node (tailscale status --json, Running, with a MagicDNS name) to learn which tailnet this archive must join. Start the host's node and run this again. Nothing was changed."; fi
+
 # Legacy design: an older install published on the host node (host:PORT -> our socket) with an nftables drop rule.
 legacy_pending=0; legacy_port=""; legacy_uid=""; main_dns=""; main_ip4=""; main_ip6=""; out=""
 legacy_rec="$DEPLOY_D/$PROJECT"
@@ -198,6 +206,13 @@ if [ -f "$legacy_rec" ] && tiy_record_is_legacy "$legacy_rec"; then
   fi
   legacy_pending=1; legacy_port="$(tiy_record_get "$legacy_rec" port)"; legacy_uid="$(tiy_record_get "$legacy_rec" uid)"
 elif [ "$retire_legacy" = 1 ]; then say "NOTE --retire-legacy-host-mapping given but $legacy_rec is not an old-design record: nothing to retire."; fi
+# The live table is compared too, not only the saved file: deleting a table that holds a rule added by hand would remove that rule.
+# Succeeds when the live table is absent (nothing to delete) or is exactly what the old installer rendered.
+legacy_live_nft_ok() {
+  [ "$dry" = 1 ] && return 0
+  nft list table inet tiy >"$tmpd/nft-live.txt" 2>/dev/null || return 0   # no such table
+  tiy_legacy_nft_live_matches "$tmpd/nft-live.txt" "$legacy_uid" "$legacy_port" "$main_ip4" "$main_ip6"
+}
 legacy_manual() {
   cat >&2 <<MAN
 Nothing was retired. The old install does not match exactly what this script would remove, so do it by hand if you want it gone:
@@ -218,7 +233,8 @@ if [ "$legacy_pending" = 1 ]; then
     main_ip4="$(tailscale ip -4 2>/dev/null | head -n1 || true)"; main_ip6="$(tailscale ip -6 2>/dev/null | head -n1 || true)"
     if [ -z "$main_ip4" ]; then why="the host node has no IPv4 address to compare the firewall file with"
     elif ! tiy_legacy_nft_matches "$NFT_FILE" "$legacy_uid" "$legacy_port" "$main_ip4" "$main_ip6"; then why="$NFT_FILE is not exactly the old rule for this one deployment"
-    elif ! tiy_legacy_nft_unit_render | cmp -s - "$TIY_SYSTEMD_DIR/$NFT_UNIT"; then why="$TIY_SYSTEMD_DIR/$NFT_UNIT is not exactly the old unit"; fi
+    elif ! tiy_legacy_nft_unit_render | cmp -s - "$TIY_SYSTEMD_DIR/$NFT_UNIT"; then why="$TIY_SYSTEMD_DIR/$NFT_UNIT is not exactly the old unit"
+    elif ! legacy_live_nft_ok; then why="the LIVE firewall table inet tiy differs from what the old installer rendered for this deployment (something was added, changed or removed by hand)"; fi
   fi
   if [ -n "$why" ]; then printf 'REFUSED: %s\n' "$why" >&2; legacy_manual; die "the old-design install does not match exactly. Nothing was changed."; fi
   say "exact match: mapping host:$legacy_port '/' -> unix:$SOCKET (Funnel off), $NFT_FILE, $NFT_UNIT and the record. They will be removed AFTER the new node is published and verified."
@@ -231,12 +247,13 @@ say "own tailscaled: unit $TS_UNIT.service, UDP port $TS_UDP, state $TS_DIR (roo
 origin="https://$TS_HOST.<tailnet>.ts.net"   # a placeholder until the node has joined; the real name is read from the node itself
 
 # State this run created, so a failure removes only that.
-created=0 publish_done=0 ts_started=0
-rollback_node() { # stops and disables only a unit this run started; keeps state so a re-run does not need a new login
+created=0 publish_done=0 ts_started=0 was_active=0 was_enabled=0
+rollback_node() { # puts the unit back to the state it had before this run (active and enabled recorded separately); keeps state so a re-run does not need a new login
   [ "$ts_started" = 1 ] || return 0
   ts_started=0
-  say "ROLLBACK: stopping and disabling $TS_UNIT.service, which this run started (its state under $TS_DIR is kept; if the node already joined, you can also delete the device '$TS_HOST' in the Tailscale admin console)"
-  systemctl disable --now "$TS_UNIT.service" >/dev/null 2>&1 || say "WARNING: could not stop $TS_UNIT.service. Run: sudo systemctl disable --now $TS_UNIT.service"
+  say "ROLLBACK: restoring $TS_UNIT.service to how it was before this run (was active: $was_active, was enabled: $was_enabled; its state under $TS_DIR is kept; if the node already joined, you can also delete the device '$TS_HOST' in the Tailscale admin console)"
+  if [ "$was_active" = 0 ]; then systemctl stop "$TS_UNIT.service" >/dev/null 2>&1 || say "WARNING: could not stop $TS_UNIT.service. Run: sudo systemctl stop $TS_UNIT.service"; fi
+  if [ "$was_enabled" = 0 ]; then systemctl disable "$TS_UNIT.service" >/dev/null 2>&1 || say "WARNING: could not disable $TS_UNIT.service. Run: sudo systemctl disable $TS_UNIT.service"; fi
 }
 manual_off() { say "To remove the mapping yourself: tailscale --socket=$TS_SOCK serve status, then tailscale --socket=$TS_SOCK serve --https=443 off (this node only; never touch the host's main node)."; }
 # Removes only the mapping this run created, and only if a fresh read still shows exactly that mapping.
@@ -336,10 +353,11 @@ fi
 step "4. Own Tailscale node '$TS_HOST' (userspace networking, root-only state, no host interface)"
 ts_unit_file="$TIY_SYSTEMD_DIR/$TS_UNIT.service"
 tiy_ts_unit_render "$tsd_bin" "$TS_UDP" | write_file "$ts_unit_file" 0644 root:root
-was_active=0; { [ "$dry" = 1 ] || ! systemctl is-active --quiet "$TS_UNIT.service" 2>/dev/null; } || was_active=1
+{ [ "$dry" = 1 ] || ! systemctl is-active --quiet "$TS_UNIT.service" 2>/dev/null; } || was_active=1
+{ [ "$dry" = 1 ] || ! systemctl is-enabled --quiet "$TS_UNIT.service" 2>/dev/null; } || was_enabled=1
 run systemctl daemon-reload || die "systemctl daemon-reload failed."
 if [ "$dry" = 1 ]; then say "DRY-RUN would run: systemctl enable $TS_UNIT.service; systemctl start $TS_UNIT.service (or try-restart it if it is already running, so a changed unit takes effect)"; else
-  [ "$was_active" = 1 ] || ts_started=1
+  ts_started=1   # from here a failure restores the recorded active and enabled state
   systemctl enable "$TS_UNIT.service" >/dev/null 2>&1 || die "could not enable $TS_UNIT.service."
   if [ "$was_active" = 1 ]; then systemctl try-restart "$TS_UNIT.service" || die "could not restart $TS_UNIT.service."; else systemctl start "$TS_UNIT.service" || die "could not start $TS_UNIT.service (journalctl -u $TS_UNIT)."; fi
   for _ in $(seq 1 30); do [ -S "$TS_SOCK" ] && tsc status --json >"$tmpd/ts-status.json" 2>/dev/null && tiy_status_state "$tmpd/ts-status.json" >/dev/null && break; sleep 1; done
@@ -364,6 +382,7 @@ join_node() {
   out="$tmpd/up.out"; : >"$out"; chmod 0600 "$out"
   if [ -n "$authkey_file" ]; then
     say "joining with the key file (nothing is printed)"
+    tiy_authkey_file_ok "$authkey_file" 0 || die "the key file or a directory above it changed since the preflight. Nothing was joined."
     timeout "$((login_timeout + 30))" tailscale --socket="$TS_SOCK" "${up_args[@]}" --auth-key="file:$authkey_file" >"$out" 2>&1 || rc=$?
   else
     timeout "$((login_timeout + 30))" tailscale --socket="$TS_SOCK" "${up_args[@]}" >"$out" 2>&1 &
@@ -389,10 +408,14 @@ join_node() {
   rm -f "${out:?}"
 }
 join_node
-if [ "$dry" = 1 ]; then say "DRY-RUN would then read: tailscale --socket=$TS_SOCK status --json, require state Running, a DNS name starting $TS_HOST. and ending .ts.net, and the tag $TIY_TAG; the public origin is https://<that DNS name> (port 443, no suffix)"
+if [ "$dry" = 1 ]; then say "DRY-RUN would then read: tailscale --socket=$TS_SOCK status --json, require state Running, a DNS name of exactly $TS_HOST.$expected_suffix (the host's tailnet; anything else is logged out and refused before the origin is written), and the tag $TIY_TAG; the public origin is https://<that DNS name> (port 443, no suffix)"
 else
   tsc status --json >"$tmpd/ts-status.json" || die "could not read this node's status."
-  origin="$(tiy_origin_from_status "$tmpd/ts-status.json" "$TS_HOST")" || die "the node joined but its name is not usable (see above). Nothing is published."
+  # The name must be exactly HOSTNAME.<the host's tailnet suffix>, before it is written anywhere or published.
+  if ! origin="$(tiy_origin_from_status "$tmpd/ts-status.json" "$TS_HOST" "$expected_suffix")"; then
+    tsc logout >/dev/null 2>&1 || say "WARNING: could not log the new node out. Delete the device '$TS_HOST' in the admin console of the tailnet it joined."
+    die "the node joined but its name is not exactly $TS_HOST.$expected_suffix (see above). The node was logged out and stopped. Nothing is written or published."
+  fi
   tiy_status_has_tag "$tmpd/ts-status.json" "$TIY_TAG" || die "the node does not carry $TIY_TAG, so the ACL cannot recognise it. Apply docs/tailscale-acl.md, remove the device '$TS_HOST' in the admin console and run this again."
   say "node '$TS_HOST' is Running with tag $TIY_TAG; the app will answer on $origin"
 fi
@@ -480,10 +503,17 @@ Persistent=true
 WantedBy=timers.target
 UNIT
 run systemctl daemon-reload || die "systemctl daemon-reload failed. Nothing was published."
+timer_off() { # a timer an earlier run enabled must be switched off too, so the reported state is the real one
+  if [ "$dry" = 1 ]; then say "DRY-RUN would run: systemctl disable --now $UNIT.timer (only if an earlier run left it enabled or active)"; return 0; fi
+  if systemctl is-enabled --quiet "$UNIT.timer" 2>/dev/null || systemctl is-active --quiet "$UNIT.timer" 2>/dev/null; then
+    systemctl disable --now "$UNIT.timer" >/dev/null 2>&1 || die "could not disable $UNIT.timer, which an earlier run enabled. Nothing was published."
+    say "disabled and stopped $UNIT.timer (an earlier run had enabled it)"
+  fi
+}
 case "$(tiy_timer_decision "$mode" "$drive_mounted")" in
   enable) run systemctl enable --now "$UNIT.timer" || die "could not enable the backup timer. Nothing was published." ;;
-  pending) say "BACKUPS ARE OFF: the timer is installed but NOT enabled because no drive is mounted at $DRIVE. Mount the backup drive there, then run this installer again. (Readiness reports this as PENDING-OWNER.)" ;;
-  staging) say "staging timer installed but not enabled. test-restore.sh makes its own backup." ;;
+  pending) timer_off; say "BACKUPS ARE OFF: the timer is installed but NOT enabled because no drive is mounted at $DRIVE. Mount the backup drive there, then run this installer again. (Readiness reports this as PENDING-OWNER.)" ;;
+  staging) timer_off; say "staging timer installed but not enabled. test-restore.sh makes its own backup." ;;
 esac
 
 # ---------------------------------------------------------------- 7b. local checks, BEFORE anything is published
@@ -563,16 +593,28 @@ if [ "$legacy_pending" = 1 ]; then
     say "NOT retired: the new install is not verified. The old mapping, firewall rule and record are untouched. Fix the failures, then run again with --retire-legacy-host-mapping."
   else
     if tailscale serve status --json >"$main_after" 2>/dev/null && tiy_serve_json_ok "$main_after" && out="$(tiy_legacy_mapping_check "$main_after" "$legacy_port" "$SOCKET" "$main_dns:$legacy_port")" \
-       && tiy_legacy_nft_matches "$NFT_FILE" "$legacy_uid" "$legacy_port" "$main_ip4" "$main_ip6"; then
+       && tiy_legacy_nft_matches "$NFT_FILE" "$legacy_uid" "$legacy_port" "$main_ip4" "$main_ip6" && legacy_live_nft_ok; then
       tailscale serve --https="$legacy_port" off || { legacy_manual; die "'tailscale serve --https=$legacy_port off' failed. Check: tailscale serve status"; }
-      if tailscale serve status --json >"$tmpd/main-final.json" 2>/dev/null && [ "$(tiy_serve_without_port "$main_before" "$legacy_port")" = "$(tiy_serve_without_port "$tmpd/main-final.json" 0)" ]; then
+      # The firewall is touched only if the read-back proves the exact mapping is gone and nothing else on the host node changed.
+      if tailscale serve status --json >"$tmpd/main-final.json" 2>/dev/null && tiy_serve_json_ok "$tmpd/main-final.json" \
+         && [ "$(tiy_serve_without_port "$main_before" "$legacy_port")" = "$(tiy_serve_without_port "$tmpd/main-final.json" 0)" ] \
+         && [ "$(tiy_port_state "$tmpd/main-final.json" "$legacy_port" "$SOCKET")" = free ]; then
         say "removed host:$legacy_port; the host node's other serve config is unchanged"
-      else say "WARNING: the host node's serve config differs from the snapshot minus port $legacy_port. Check: tailscale serve status"; exit_code=1; fi
-      systemctl disable --now "$NFT_UNIT" >/dev/null 2>&1 || true
-      if nft list table inet tiy >/dev/null 2>&1; then nft delete table inet tiy || say "WARNING: could not delete table inet tiy; do it by hand: nft delete table inet tiy"; fi
-      rm -f "${NFT_FILE:?}" "${TIY_SYSTEMD_DIR:?}/${NFT_UNIT:?}"; systemctl daemon-reload
-      install_record
-      say "retired the old mapping, the firewall table and unit, and replaced the old record"
+        # Check the live table again right before the unit's ExecStop (which deletes it) and the explicit delete.
+        if legacy_live_nft_ok; then
+          systemctl disable --now "$NFT_UNIT" >/dev/null 2>&1 || true
+          if nft list table inet tiy >/dev/null 2>&1; then nft delete table inet tiy || say "WARNING: could not delete table inet tiy; do it by hand: nft delete table inet tiy"; fi
+          rm -f "${NFT_FILE:?}" "${TIY_SYSTEMD_DIR:?}/${NFT_UNIT:?}"; systemctl daemon-reload
+          install_record
+          say "retired the old mapping, the firewall table and unit, and replaced the old record"
+        else
+          echo "REFUSED: the live firewall table inet tiy changed and no longer matches what the old installer rendered. It, the unit and the file were left as they are." >&2; legacy_manual
+          install_record; exit_code=1
+        fi
+      else
+        say "WARNING: the read-back does not show the old mapping gone with the host node's other serve config unchanged. The firewall table, unit and file were NOT touched. Check: tailscale serve status"
+        legacy_manual; install_record; exit_code=1
+      fi
     else
       echo "REFUSED: the old design no longer matches exactly what would be removed (${out:-see the firewall file}). The new install is in place; the old parts were left as they are." >&2; legacy_manual
       install_record   # the new record is still needed to protect this deployment; the old facts stay in the files for manual cleanup
