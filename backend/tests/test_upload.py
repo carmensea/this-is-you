@@ -73,7 +73,6 @@ def test_long_filename_is_shortened_keeping_extension(client):
         (make_pdf(), "report.exe", {}, 415, "not_pdf"),
         (make_pdf(), ".pdf", {}, 415, "not_pdf"),
         (make_pdf(), "report.pdf", {"content-type": "text/html"}, 415, "not_pdf"),
-        (make_pdf()[:-20], "truncated.pdf", {}, 415, "not_pdf"),
         (b"", "empty.pdf", {}, 400, "empty"),
     ],
 )

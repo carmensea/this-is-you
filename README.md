@@ -96,7 +96,7 @@ Settings are environment variables:
 ## How uploads work
 
 1. The file streams into a private temp file while being hashed, with the size limit enforced as it arrives.
-2. It must have a `.pdf` name, start with a PDF header and end with a PDF end marker. This catches wrong and truncated files. It does not prove that a PDF is well formed.
+2. It must have a `.pdf` name and start with a PDF header. A file that starts as a PDF but is cut off or damaged is still kept, as your original, and shown as not read. It does not prove that a PDF is well formed.
 3. It moves to `originals/` as read-only, named by its hash. The name you gave it is only stored as text, and is never used to build a path.
 4. Its metadata is saved. If those exact bytes are already in the archive, no new document or file is created, and the arrival is recorded in the document's import history.
 5. The file is queued to be read, one document at a time in the background.

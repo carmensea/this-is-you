@@ -195,7 +195,8 @@ def test_a_report_filters_pages_and_removes_only_itself(client):
     batch = start(client)
     run_all(client, batch)
     failed = report(client, batch, category="failed")
-    assert failed["total"] == 3 and all(r["state"] == "rejected" for r in failed["items"])
+    # Two are refused (not a PDF, empty). The cut-off PDF is stored, as the person's original, and shows as not read.
+    assert failed["total"] == 3 and sorted(r["state"] for r in failed["items"]) == ["rejected", "rejected", "stored"]
     page = report(client, batch, limit=4, offset=8)
     assert page["total"] == len(MESSY) and len(page["items"]) == 3
     documents = len(client.get("/api/documents").json()["documents"])

@@ -75,8 +75,9 @@ class OriginalStore:
                 os.fsync(out.fileno())
             if size == 0:
                 raise UploadRejected(400, "empty", "This file is empty. Nothing was stored.")
-            # The two markers every PDF reader relies on. A truncated download fails the second.
-            if b"%PDF-" not in head or b"%%EOF" not in tail:
+            # Only the header decides whether this is a PDF at all. A file cut off before its end is still the user's
+            # original record: it is kept, and shows as unreadable, rather than being refused and lost.
+            if b"%PDF-" not in head:
                 raise not_a_pdf()
         except BaseException:
             temp_path.unlink(missing_ok=True)

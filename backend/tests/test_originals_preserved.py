@@ -201,17 +201,20 @@ def test_a_non_pdf_with_a_pdf_name_is_refused_with_a_reason_and_nothing_is_store
     assert not list((data_dir / "incoming").iterdir())
 
 
-def test_a_pdf_cut_before_its_end_is_refused_with_a_reason_and_the_person_keeps_their_file(client, data_dir):
-    """Documented behavior today: without the end marker nothing is stored, and the refusal is shown."""
+def test_a_pdf_cut_before_its_end_is_kept_and_shown_as_not_read(client, data_dir):
+    """A truncated download that still starts as a PDF is the person's original: it is kept, never refused."""
     cut = pdfs.text_pdf(pdfs.LAB_REPORT)[:200]
-    answer = upload(client, cut, "cut.pdf")
-    assert answer.status_code == 415 and "Nothing was stored" in answer.text
-    assert documents(client) == []
+    assert upload(client, cut, "cut.pdf").status_code == 201
+    assert_kept(client, data_dir, cut, ("failed", "no_text"))
+
+
+def test_a_pdf_cut_before_its_end_is_kept_in_a_batch_too(client, data_dir):
+    cut = pdfs.text_pdf(pdfs.LAB_REPORT)[:200]
     batch = start(client)
     item = listing(client, batch, {"Records/cut.pdf": cut})["Records/cut.pdf"]
     row = send(client, batch, item, cut).json()
-    assert row["state"] == "rejected" and "Nothing was stored" in row["message"]
-    assert summary(client, batch)["counts"] == {"failed": 1}
+    assert row["state"] != "rejected"
+    assert_kept(client, data_dir, cut, ("failed", "no_text"))
 
 
 @pytest.mark.parametrize("name, content_type", [
