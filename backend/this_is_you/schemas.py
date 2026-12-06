@@ -55,6 +55,8 @@ class DocumentOut(BaseModel):
     page_count: int | None
     pages_read: int
     pages_with_text: int
+    pages_ocr: int = 0
+    ocr_note: str | None = None
     truncated: bool
     metadata: dict[str, FieldOut]
     possible_duplicates: list[str]
@@ -78,7 +80,7 @@ class DocumentOut(BaseModel):
             id=d.id, original_filename=d.original_filename, imported_at=d.imported_at, media_type=d.media_type, byte_size=d.byte_size, sha256=d.sha256,
             content_url=f"/api/documents/{d.id}/content", extraction_status=d.extraction_status.value, review_status=d.review_status.value,
             verification_status=d.verification_status.value, page_count=run.page_count if run else None, pages_read=run.pages_read if run else 0,
-            pages_with_text=run.pages_with_text if run else 0, truncated=run.truncated if run else False, metadata=fields,
+            pages_with_text=run.pages_with_text if run else 0, pages_ocr=run.pages_ocr if run else 0, ocr_note=run.ocr_note if run else None, truncated=run.truncated if run else False, metadata=fields,
             possible_duplicates=(duplicates or {}).get(d.id, []),
             identity=IdentityOut(**assess(profile, run.patient_found if run else None).__dict__),
         )

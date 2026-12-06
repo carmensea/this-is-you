@@ -24,6 +24,7 @@ MAX_OUTPUT = 2 * 1024 * 1024
 _EXIT = struct.Struct(">i")
 TIMED_OUT = -1000
 _LIMIT_KEYS = {"cpu_seconds", "memory_bytes", "max_pages", "max_chars"}
+_OCR_KEYS = {"wall_seconds", "ocr_pages", "ocr_dpi", "ocr_seconds", "ocr_cpu_seconds", "ocr_address_bytes"}
 _PR_SET_DUMPABLE = 4
 
 
@@ -53,7 +54,8 @@ def _handle(connection: socket.socket) -> None:
             code, out = _run([sys.executable, "-I", "-c", SELF_TEST, str(request["canary"])], subprocess.DEVNULL, 60)
         elif request["op"] == "read":
             limits = request["limits"]
-            if set(limits) != _LIMIT_KEYS or not all(isinstance(limits[k], int) for k in _LIMIT_KEYS) or len(fds) != 1:
+            keys = set(limits)
+            if not (keys == _LIMIT_KEYS or keys == _LIMIT_KEYS | _OCR_KEYS) or not all(type(limits[k]) is int for k in keys) or len(fds) != 1:
                 raise ValueError
             today = date.fromisoformat(request["today"]).isoformat()
             wall = float(request["wall_seconds"])

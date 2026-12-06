@@ -51,6 +51,10 @@ export interface DocumentDto {
   page_count: number | null;
   pages_read: number;
   pages_with_text: number;
+  /** Pages with no text layer that local text recognition (OCR) read. Absent from older servers. */
+  pages_ocr?: number;
+  /** Why scanned pages were left unread, when some were. */
+  ocr_note?: string | null;
   truncated: boolean;
   metadata: Record<MetadataFieldKey, FieldDto>;
   possible_duplicates: string[];
@@ -68,7 +72,7 @@ const EXTRACTION_NOTE: Partial<Record<ExtractionStatus, string>> = {
   pending: 'Waiting to be read on this computer.',
   running: 'Being read on this computer.',
   image_only:
-    'Image-only PDF: it has no readable text, and scanned pages cannot be read in this version. Enter the details by hand.',
+    'Image-only PDF: it has no text layer, and text recognition could not read its scanned pages. Enter the details by hand.',
   encrypted: 'This PDF is password protected, so it was not read. Enter the details by hand.',
   no_text: 'No readable text was found in this PDF. Enter the details by hand.',
   failed: 'This file could not be read. It may be damaged. The original is stored unchanged.',
@@ -98,6 +102,10 @@ export function toArchiveDocument(dto: DocumentDto): ArchiveDocument {
     dto.extraction_status === 'partial'
       ? `Only part of this file was read: ${dto.pages_with_text} of ${dto.page_count ?? dto.pages_read} pages had readable text${dto.truncated ? ', and it was past the reading limit' : ''}.`
       : undefined,
+    dto.pages_ocr
+      ? `${dto.pages_ocr} scanned ${dto.pages_ocr === 1 ? 'page was' : 'pages were'} read by text recognition (OCR) on this computer. Everything read from ${dto.pages_ocr === 1 ? 'it' : 'them'} is low confidence and can contain mistakes: check each value against the original.`
+      : undefined,
+    dto.ocr_note ?? undefined,
     dto.possible_duplicates.length
       ? 'Possible duplicate: another file in the archive has the same text. Both are kept.'
       : undefined,

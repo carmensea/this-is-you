@@ -1038,6 +1038,14 @@ def test_a_document_is_read_through_the_socket_with_only_an_open_file(reader, tm
     assert result.status == "extracted" and result.lab_rows
 
 
+def test_a_scan_is_read_by_ocr_through_the_socket(reader, tmp_path, monkeypatch):
+    path = tmp_path / "scan.pdf"
+    path.write_bytes(pdfs.scanned_pdf(pdfs.CBC_VALUE_UNIT_RANGE))
+    monkeypatch.setattr(sandbox, "_reader_socket", reader)
+    result = extract(path)
+    assert result.status == "extracted" and result.ocr_pages == [1] and result.lab_rows and {r["confidence"] for r in result.lab_rows} == {"low"}
+
+
 def test_the_reader_accepts_limits_and_a_date_but_never_a_command(reader, tmp_path):
     from this_is_you.extraction.reader_service import client_exchange
 

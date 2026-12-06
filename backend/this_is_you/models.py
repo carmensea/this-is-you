@@ -180,6 +180,10 @@ class ExtractionRun(Base):
     pages_with_text: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     pages_failed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Pages with no text layer that local text recognition read. Everything found on them is low confidence.
+    pages_ocr: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # Why scanned pages were left unread, when some were. Empty on a reading made before text recognition existed.
+    ocr_note: Mapped[str | None] = mapped_column(String(200))
     # Hash of the normalized text, to notice the same report saved as a different file.
     text_sha256: Mapped[str | None] = mapped_column(String(64), index=True)
     # Names and birth dates printed under a patient label. Empty when the file could not be read.

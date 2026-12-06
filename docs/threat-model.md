@@ -51,6 +51,7 @@ The intended setup is an always-on Linux mini PC, reached privately from a phone
 Assumes the parser can be subverted by a crafted file.
 
 - One process per document, with no environment, no stderr, and limits on CPU, memory, output and open files.
+- **Scanned pages are read inside the same reader,** by pypdfium2 and RapidOCR (ONNX models that ship in the wheel, run on the CPU on one thread). They are loaded only when a page has no text, so most documents never touch them. They run under the same limits, with their own allowance for pages, resolution, time, processor time and address space, and a timeout or memory limit during OCR returns the reading without the scanned pages rather than losing the file. They add native code (pdfium, onnxruntime, OpenCV) to what parses an untrusted file. The container's isolation is what contains it. Nothing in them fetches anything, and a test fails if a socket event occurs during OCR.
 - **The document arrives as an open file.** The reader is never told a path, so the archive's location is not in its arguments.
 - **In production, its own container**, with a different account, no network, no archive, no backups, a read-only filesystem and no capabilities. The kernel enforces all of it through Docker's standard settings. The app hands it one document as an open, read-only file over a Unix socket.
 - **In development on macOS,** `sandbox-exec`. **On Linux outside a container,** `bubblewrap` where the system allows it. Stock Ubuntu 24.04 does not, on the host or in Docker, even with Docker's protections turned off, and a test on macOS said nothing about that.
@@ -96,6 +97,7 @@ Assumes the parser can be subverted by a crafted file.
 4. **Records remain in page memory when a session ends mid-use.** The sign-in screen replaces them on screen so an import can continue. Signing out on purpose reloads the page and drops them.
 5. **Cookies ignore ports.** In development on `127.0.0.1`, other local web apps you run receive this cookie on requests to themselves. Production uses a `__Host-` cookie, Secure, on one exact hostname.
 6. **The reader sandbox limits what a subverted reader can do, not what it can report.** It could still return false results for that document, and read that one document. Results stay unverified until a person checks them.
+6a. **OCR can misread without any sign of it.** A digit read wrongly in a scan looks exactly like a right one. Everything read by OCR is low confidence, flagged, and kept out of group approvals, but only a person comparing with the original catches it.
 7. **macOS sandbox:** `sandbox-exec` is deprecated by Apple, though it works today. File metadata (names and sizes, given an exact path) remains visible to the reader.
 8. **Metadata in plain sight:** an encrypted backup's name shows its date and its size shows roughly how much it holds. `doctor` output and the service's start message show folder paths.
 9. **Deleted is not erased.** `prune` and report removal do not defeat disk forensics or snapshots such as Time Machine, which also hold copies. Rely on full-disk encryption.

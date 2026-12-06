@@ -4,12 +4,12 @@ A local-first, open-source personal health archive and time machine. Pick any da
 
 This version does two separate things:
 
-- **Your archive** stores real PDF files on your computer, unchanged, and reads text-based ones to propose document details and common laboratory results. Nothing counts as verified until you approve it. Biomarkers, Overview, Medical history and Compare show only results you have verified, or entered yourself.
+- **Your archive** stores real PDF files on your computer, unchanged, and reads text-based ones, and scanned pages with local OCR, to propose document details and common laboratory results. Nothing counts as verified until you approve it. Biomarkers, Overview, Medical history and Compare show only results you have verified, or entered yourself.
 - **The demo archive** is a complete, entirely fictional record. Its import is simulated.
 
 The two never mix. See [Demo mode](#demo-mode).
 
-The app does not interpret results or give medical advice. It has no AI features and does no OCR.
+The app does not interpret results or give medical advice. It has no AI features. Scanned pages are read by local text recognition (OCR) that runs on this computer, never online: see [Scanned pages](#scanned-pages-and-ocr).
 
 ## Run it
 
@@ -106,7 +106,7 @@ Choose or drop a folder on the Import screen. Nested folders are included, and f
 - **Every file gets a line in the report,** including files that were refused. Nothing is skipped silently.
 - **The report is saved in the archive,** so closing the browser or a crash does not lose it. Sending stops if the browser closes, because only the browser can read your folder. Reading continues in the service.
 - **To continue,** choose the same folder again. Finished files are not sent again, and identical bytes are one document, however many times they arrive. A file's report line changes in the same database transaction as its document. One crash window can still leave the report off by one, with no file lost: see [known issues](docs/known-issues.md).
-- **Stored, read and verified are separate.** A scanned file is stored and not read. Nothing is verified by importing.
+- **Stored, read and verified are separate.** A scanned file is stored, and its pages are read by OCR where that works. Anything OCR read is marked as such and needs checking. Nothing is verified by importing.
 - **Retry failures** reads failed files again. Files that never arrived need the folder chosen again after a page reload, since the browser no longer has access to them.
 - Your files are only read, never changed. **Remove this report** deletes the report and its folder paths from the archive after asking. The documents stay, and older backups still hold the report.
 
@@ -247,10 +247,21 @@ For your own installation later, the service reads `THIS_IS_YOU_EPIC_NONPRODUCTI
 
 **Delete document** on the Documents screen asks first, by name, then removes the file and everything known from it: readings, results, decisions, review approvals and its rows in the import report. Other documents are not touched. It is permanent, and a crash partway either finishes it at the next start or leaves everything in place. It does not reach backups already made, which still hold the file until they are removed, and a deleted file's folder will import it again if chosen again.
 
+## Scanned pages and OCR
+
+A page with no text layer is drawn and read by RapidOCR, a small recognition model that runs on the CPU inside the reader. Its models are part of the installed software, so nothing is downloaded and nothing is sent anywhere: the reader has no network, and a test checks that reading a scan opens no socket. Pages that have text keep the ordinary reading.
+
+- **OCR is a guess, and is treated as one.** Everything read this way is low confidence, is marked "Read by OCR" in the review screen, and carries a note to check every character against the original. It never joins an approve-as-a-group, so each result is checked one at a time. A misread digit in a laboratory value is the realistic failure, and nothing in the app can catch it. Only you can, by comparing with the original.
+- **Accuracy** is good on clean, printed, upright pages scanned at 150 dpi or more, and falls on photographs, skewed or shadowed pages, small print, handwriting, stamps over text, and tables whose columns sit far apart. Only English reports are expected to work. A scan of a table can come out as separate lines, so results from it may be missing.
+- **Limits, per document:** the first 10 scanned pages (further ones are left unread and the file is marked partial), drawn at 150 dpi and never above 200 dpi or 2400 pixels on a side, 60 seconds of clock time and 60 of processor time for the scanned pages, about 1 GiB of memory. A page that goes past a limit stops OCR. Text found on other pages is kept. The settings are in `Limits` in `backend/this_is_you/extraction/runner.py`. A 10-page scan takes about 20 seconds.
+- **If it fails,** for any reason (a limit, a crash, a blank or garbled page, nothing recognizable), the original file stays stored exactly as it was, the document shows as not read with the reason, and its details can be entered by hand. **Read again** tries once more.
+- **Scans read before this existed** are read again once, automatically, the first time the service starts.
+- **Documents that were read by OCR** are not compared as possible duplicates by their text, because two scans of one page never read identically.
+
 ## What the document reader does not handle
 
 
-- **Scanned or image-only PDFs** are detected, stored and viewable, but not read. There is no OCR. Enter their details by hand.
+- **Scanned or image-only PDFs** are read by local OCR, with the limits below. A scan OCR cannot make sense of is stored, viewable and marked not read, with the reason. Enter its details by hand.
 - **Password-protected PDFs** are detected and not opened by the reader, even if the password is blank.
 - **Partly readable files** are marked `partial`, for example when some pages are scans. Only the first 30 pages are read.
 - **Non-English documents and unusual layouts** will mostly get no proposal. Rules look for English labels. Finding nothing is reported as nothing. A result split across lines, or a table drawn as an image, is not recognized.

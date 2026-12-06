@@ -53,6 +53,7 @@ def record_result(session: Session, document: Document, result: ExtractionResult
     run = ExtractionRun(
         document_id=document.id, method=METHOD, status=ExtractionStatus(result.status), finished_at=utc_now(), page_count=result.page_count,
         pages_read=result.pages_read, pages_with_text=result.pages_with_text, pages_failed=result.pages_failed, truncated=result.truncated, text_sha256=result.text_sha256, patient_found=result.patient,
+        pages_ocr=len(result.ocr_pages), ocr_note=result.ocr_note,
     )
     for p in result.proposals:
         run.proposals.append(MetadataProposal(field=MetadataField(p["field"]), value=p["value"], confidence=Confidence(p["confidence"]), reason=p["reason"], source_page=p["page"], source_snippet=p["snippet"]))
@@ -98,6 +99,11 @@ def documents_to_resume(sessions: sessionmaker[Session]) -> list[str]:
         outdated = [doc for doc, method in latest.items() if method != METHOD]
         if outdated:
             session.execute(update(Document).where(Document.id.in_(outdated), Document.extraction_status.in_(READABLE)).values(extraction_status=ExtractionStatus.PENDING))
+        # Scanned files read before text recognition existed are read again, once: the new reading always says why or how.
+        last_run = {r.document_id: r for r in session.scalars(select(ExtractionRun).order_by(ExtractionRun.id))}
+        before_ocr = [doc for doc, run in last_run.items() if run.ocr_note is None]
+        if before_ocr:
+            session.execute(update(Document).where(Document.id.in_(before_ocr), Document.extraction_status == ExtractionStatus.IMAGE_ONLY).values(extraction_status=ExtractionStatus.PENDING))
         session.commit()
         return list(session.scalars(select(Document.id).where(Document.extraction_status == ExtractionStatus.PENDING)))
 

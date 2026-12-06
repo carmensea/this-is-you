@@ -12,7 +12,7 @@ from typing import BinaryIO
 
 from .reader_service import TIMED_OUT, client_exchange
 from .sandbox import reader_socket, wrap
-from .worker import EXIT_MEMORY
+from .worker import EXIT_MEMORY, EXIT_TIMEOUT
 
 _STATUSES = {"extracted", "partial", "image_only", "encrypted", "no_text", "failed", "too_complex"}
 _FIELDS = {"document_type", "service_date", "provider", "report_title"}
@@ -27,6 +27,26 @@ class Limits:
     memory_bytes: int = 1024 * 1024 * 1024
     max_pages: int = 30
     max_chars: int = 400_000
+    # Scanned pages, read by local text recognition inside the reader. 0 pages turns it off.
+    # The reader container's memory limit is 1.5 GiB. memory_bytes, held by the watchdog, is what counts against it.
+    ocr_pages: int = 10  # Per document. Further scanned pages are left unread and the reading is partial.
+    ocr_dpi: int = 150  # The reader never draws a page above 200 dpi or 2400 pixels on a side, whatever this says.
+    ocr_seconds: int = 60  # Wall clock for the scanned pages of one document, on top of wall_seconds.
+    ocr_cpu_seconds: int = 60  # Processor time for them, on top of cpu_seconds.
+    ocr_address_bytes: int = 3 * 1024 * 1024 * 1024  # Address space, not memory: onnxruntime reserves far more than it touches.
+
+    @property
+    def total_wall_seconds(self) -> float:
+        return self.wall_seconds + (self.ocr_seconds + 5 if self.ocr_pages > 0 else 0)
+
+    def worker_limits(self) -> dict:
+        found = {"cpu_seconds": self.cpu_seconds, "memory_bytes": self.memory_bytes, "max_pages": self.max_pages, "max_chars": self.max_chars}
+        if self.ocr_pages > 0:
+            found.update(
+                wall_seconds=int(self.wall_seconds), ocr_pages=self.ocr_pages, ocr_dpi=self.ocr_dpi, ocr_seconds=self.ocr_seconds,
+                ocr_cpu_seconds=self.ocr_cpu_seconds, ocr_address_bytes=self.ocr_address_bytes,
+            )
+        return found
 
 
 @dataclass
@@ -41,6 +61,9 @@ class ExtractionResult:
     proposals: list[dict] = field(default_factory=list)
     lab_rows: list[dict] = field(default_factory=list)
     patient: dict | None = None
+    # Pages read by text recognition, and why scanned pages were left unread, if some were.
+    ocr_pages: list[int] = field(default_factory=list)
+    ocr_note: str | None = None
 
 
 def _clean_proposal(raw: dict) -> dict | None:
@@ -101,11 +124,13 @@ def parse_output(stdout: bytes) -> ExtractionResult:
         proposals=[p for p in map(_clean_proposal, data.get("proposals") or []) if p],
         lab_rows=[r for r in map(_clean_lab_row, data.get("lab_rows") or []) if r],
         patient=_clean_patient(data.get("patient")),
+        ocr_pages=[n for n in data.get("ocr_pages") or [] if isinstance(n, int) and 0 < n <= 100_000][:1000] if isinstance(data.get("ocr_pages"), list) else [],
+        ocr_note=_text(data.get("ocr_note"), 200),
     )
 
 
 def worker_command(limits: Limits, today: date) -> list[str]:
-    payload = json.dumps({"cpu_seconds": limits.cpu_seconds, "memory_bytes": limits.memory_bytes, "max_pages": limits.max_pages, "max_chars": limits.max_chars})
+    payload = json.dumps(limits.worker_limits())
     # -I ignores environment variables and the current directory, so nothing can steer what gets imported.
     return [sys.executable, "-I", "-m", "this_is_you.extraction.worker", payload, today.isoformat()]
 
@@ -115,7 +140,7 @@ class ReaderUnavailable(Exception):
 
 
 def _interpret(code: int, stdout: bytes) -> ExtractionResult:
-    if code == TIMED_OUT or code in (EXIT_MEMORY, -signal.SIGXCPU, -signal.SIGKILL, -signal.SIGSEGV):
+    if code == TIMED_OUT or code in (EXIT_MEMORY, EXIT_TIMEOUT, -signal.SIGXCPU, -signal.SIGKILL, -signal.SIGSEGV):
         return ExtractionResult("too_complex")
     if code != 0:
         return ExtractionResult("failed")
@@ -136,11 +161,10 @@ def run_command(command: list[str], wall_seconds: float, document: BinaryIO | in
 
 def _read_remotely(socket_path: str, document: BinaryIO, limits: Limits, today: date) -> ExtractionResult:
     request = {
-        "op": "read", "today": today.isoformat(), "wall_seconds": limits.wall_seconds,
-        "limits": {"cpu_seconds": limits.cpu_seconds, "memory_bytes": limits.memory_bytes, "max_pages": limits.max_pages, "max_chars": limits.max_chars},
+        "op": "read", "today": today.isoformat(), "wall_seconds": limits.total_wall_seconds, "limits": limits.worker_limits(),
     }
     try:
-        code, stdout = client_exchange(socket_path, request, document.fileno(), limits.wall_seconds + 15)
+        code, stdout = client_exchange(socket_path, request, document.fileno(), limits.total_wall_seconds + 15)
     except (FileNotFoundError, ConnectionRefusedError) as problem:
         raise ReaderUnavailable from problem
     except OSError:
@@ -153,6 +177,6 @@ def extract(path: Path, limits: Limits = Limits(), today: date | None = None) ->
         with path.open("rb") as document:
             if (socket_path := reader_socket()) is not None:
                 return _read_remotely(socket_path, document, limits, today or date.today())
-            return run_command(wrap(worker_command(limits, today or date.today())), limits.wall_seconds, document)
+            return run_command(wrap(worker_command(limits, today or date.today())), limits.total_wall_seconds, document)
     except OSError:
         return ExtractionResult("failed")
