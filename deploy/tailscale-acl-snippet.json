@@ -18,21 +18,29 @@
   },
 
   "acls": [
-    // The ONE new rule: the two authorized devices -> archive, HTTPS only.
+    // The ONE new rule: the two authorized devices -> archive, HTTPS over TCP only ("proto" keeps UDP 443 closed).
     {
       "action": "accept",
       "src":    ["laptop", "phone"],
+      "proto":  "tcp",
       "dst":    ["tag:archive:443"]
     }
-    // ALSO REQUIRED if your policy has a broad rule such as {"src":["*"],"dst":["*:*"]}:
-    // change its dst as shown in docs/tailscale-acl.md section "Narrowing the broad rule",
-    // for example  "dst": ["autogroup:member:*"]  (keeps every untagged device reachable, excludes tag:archive).
+    // MANDATORY, and not done by adding the rule above: find EVERYTHING that can already reach the archive
+    // (docs/tailscale-acl.md, "Find everything that can already reach the archive"):
+    //  1. Search EVERY rule in "acls" AND every entry in "grants" whose destination could match the archive's
+    //     100.x address or tag:archive: "*", "*:*", autogroup:* (member, tagged, internet...), tag:*, CIDRs such as
+    //     100.64.0.0/10, IP ranges, host aliases and IP sets. This includes rules from a specific third device.
+    //  2. Narrow or delete each one, e.g. "dst": ["autogroup:member:*"] instead of "*:*".
+    //  3. Add a deny test below for EVERY other device you own (the full Machines list), not just other-dev/voyager.
   ],
 
   "tests": [
     // Authorized devices reach the archive.
-    {"src": "laptop", "accept": ["tag:archive:443"]},
-    {"src": "phone",  "accept": ["tag:archive:443"]},
+    {"src": "laptop", "proto": "tcp", "accept": ["tag:archive:443"]},
+    {"src": "phone",  "proto": "tcp", "accept": ["tag:archive:443"]},
+    // UDP 443 is not allowed, even for the authorized devices.
+    {"src": "laptop", "proto": "udp", "deny": ["tag:archive:443"]},
+    {"src": "phone",  "proto": "udp", "deny": ["tag:archive:443"]},
 
     // Existing access to the host's other apps must still work (the save is refused if it broke).
     {"src": "laptop", "accept": ["voyager:443", "voyager:8443", "voyager:8444", "voyager:8445",
@@ -41,6 +49,8 @@
                                  "voyager:8446", "voyager:8447", "voyager:8448", "voyager:8449"]},
 
     // Everyone else is shut out of the archive, on 443 and on any other port.
+    // ONE deny entry for EVERY other device or user you own (add a host alias for each one in "hosts").
+    // Two examples are not enough: a single forgotten third device with its own rule would still get in.
     {"src": "other-dev", "deny": ["tag:archive:443", "tag:archive:80", "tag:archive:22"]},
     {"src": "voyager",   "deny": ["tag:archive:443", "tag:archive:80", "tag:archive:22"]}
   ]
