@@ -264,6 +264,25 @@ def test_a_scan_whose_picture_is_not_a_top_level_image_is_read_by_ocr(tmp_path, 
     assert result.ocr_pages == [1] and result.lab_rows and result.status != "image_only"
 
 
+@pytest.mark.parametrize("make", [pdfs.form_scan_pdf, pdfs.inline_scan_pdf], ids=["image_in_form_xobject", "inline_image"])
+def test_a_scan_carrying_a_short_text_label_is_still_read_by_ocr(tmp_path, make):
+    body = make(REPORT, label="Page 1")
+    assert "Page 1" in __import__("pypdf").PdfReader(__import__("io").BytesIO(body)).pages[0].extract_text()
+    result = read(tmp_path, body)
+    assert result.ocr_pages == [1] and result.lab_rows and result.status != "image_only"
+
+
+def test_a_page_with_real_text_is_never_sent_to_ocr(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ocr.Recognizer, "_load", lambda self: calls.append(1))
+    assert read(tmp_path, pdfs.text_pdf(REPORT)).ocr_pages == []
+    assert calls == []
+
+
+def test_a_page_with_only_a_short_label_and_no_picture_yields_nothing_from_ocr(tmp_path):
+    assert read(tmp_path, pdfs.text_pdf(["Page 1"])).ocr_pages == []
+
+
 def test_an_empty_or_blank_page_never_starts_recognition(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(ocr.Recognizer, "_load", lambda self: calls.append(1))
