@@ -17,7 +17,7 @@ Look first with `--dry-run`. `--allowed-logins` takes `name@domain` entries sepa
 1. The installer exits non-zero if any readiness check fails, and stops before publishing if the local isolation checks fail. Read the report's last line. `RESULT: PASS` is wanted, and `PENDING-OWNER` lines are things only you can do (ACL deny tests from an unapproved device); they are never passes. Any `FAIL` line says what to fix. Run it again any time: `sudo deploy/verify-readiness.sh`.
 2. Set the sign-in passphrase and the backup passphrase yourself. The installer prints the two exact commands (`... exec app python -m this_is_you set-passphrase` and `... backup-key set`). Write the backup passphrase down somewhere that is not this machine.
 3. Paste `deploy/tailscale-acl-snippet.json` into the Tailscale admin console (only the tailnet owner can). Check it as described in [deployment.md section 4](deployment.md#the-tailnet-acl-only-the-tailscale-owner-can-do-this).
-4. Open `https://<machine>.<tailnet>.ts.net:8450` on `macbook-air-2` or `iphone193`, and sign in.
+4. Open `https://<machine>.<tailnet>.ts.net:8450` on `macbook-air-2` or `iphone193`, and sign in. Do this on both the phone and the laptop: each must show the sign-in page (not "Forbidden" and not a blank page). `verify-readiness.sh` cannot prove this from the host, so its end-to-end probe is `PENDING-OWNER` unless the host's own tailnet identity is allow-listed; this browser check is the real test.
 5. Mount the backup drive and run the installer again so backups are enabled, then check `systemctl list-timers` the next day.
 
 ## Staging check of backups

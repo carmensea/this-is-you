@@ -34,11 +34,12 @@ DRY RUN: would check ($mode, root $ROOT, port $PORT):
  a. development account isolation: files, socket, docker, sudo, groups, tailnet port, tailscale operator (check-isolation.sh as $agent_user)
  b. containers app and reader: NetworkMode none, read-only rootfs, cap_drop ALL, no-new-privileges, no published ports, not privileged
  c. outbound denial from inside each container: TCP 1.1.1.1:443, DNS, UDP, abstract and unix tricks, only the lo interface
- d. tailscale: port $PORT mapped to $SOCKET, funnel off, prior mappings unchanged versus $SERVE_BEFORE
+ d. tailscale: port $PORT mapped to $SOCKET (HTTPS, expected host, no foreground mapping), funnel off, prior mappings unchanged versus $SERVE_BEFORE
  e. inbound: no new non-loopback listeners versus $SS_BEFORE, host LAN addresses refuse port $PORT
- f. app: with an allowed identity header: signed-out 401, wrong Host 403; a disallowed login 403; exact codes required, curl failures are FAILs
+ f. app: direct socket probes shaped like tailscaled (Host localhost, X-Forwarded-Host/Proto, login): GET / 200 HTML, signed-out 401; missing/wrong X-Forwarded-Host, wrong Host, disallowed login 403.
+    Then a real probe through the published https URL as root (/ 200 HTML, /api/documents 401): PASS only if both match, PENDING-OWNER (browser check) if it cannot run or gets 403
  h. owner-only steps (ACL deny tests, an unapproved device) are listed as PENDING-OWNER, never PASS
- (stage: $stage. pre = a b c, post = a-HTTP d e f g h)
+ (stage: $stage. pre = a b c (b includes the effective mounts and the project container inventory), post = a-HTTP d e f g h)
  g. no Cloudflare tunnel, no extra tailscale or proxy container
 LIST
   exit 0
@@ -60,14 +61,16 @@ echo "This Is You readiness check: mode=$mode root=$ROOT port=$PORT at $(date -u
 origin="$(sed -n 's/^TIY_PUBLIC_ORIGIN=//p' "$ENVFILE" 2>/dev/null | head -n1)"
 host="${origin#https://}"
 ts_ip="$(tailscale ip -4 2>/dev/null | head -n1)"
+# The configured root and drive are checked, plus the other deployment's default root.
+if [ "$mode" = production ]; then other_root="$TIY_STAGING_ROOT"; else other_root="$TIY_PROD_ROOT"; fi
 login="$(sed -n 's/^TIY_ALLOWED_LOGINS=//p' "$ENVFILE" 2>/dev/null | head -n1 | cut -d, -f1)"
 
 if [ "$want_pre" = 1 ]; then
 section "a. Development account isolation ($agent_user)"
 if id -u "$agent_user" >/dev/null 2>&1; then
   # The script is fed on stdin, so the account never needs to read this repository.
-  out="$(sudo -u "$agent_user" env TIY_TS_IP="$ts_ip" TIY_PORTS="$PORTS" TIY_STAGING_ROOT="$TIY_STAGING_ROOT" HOME="$(getent passwd "$agent_user" | cut -d: -f6)" \
-    bash -s -- "$TIY_PROD_ROOT" "$PARENT/backup-drive" <"$HERE/check-isolation.sh" 2>&1)"; rc=$?
+  out="$(sudo -u "$agent_user" env TIY_TS_IP="$ts_ip" TIY_PORTS="$PORTS" TIY_STAGING_ROOT="$other_root" HOME="$(getent passwd "$agent_user" | cut -d: -f6)" \
+    bash -s -- "$ROOT" "$DRIVE" <"$HERE/check-isolation.sh" 2>&1)"; rc=$?
   printf '%s\n' "$out" | grep -E '^(PASS|FAIL|NOTE)' | sed 's/^/  /'
   check "check-isolation.sh passes as $agent_user" "$rc"
 else
@@ -85,9 +88,19 @@ section "b. Containers: kernel-enforced settings"
 for svc in app reader; do
   cid="$(dc ps -q "$svc" 2>/dev/null | head -n1)"
   if [ -z "$cid" ]; then bad "$svc is not running"; continue; fi
-  res="$(docker inspect "$cid" | python3 -I -c '
+  res="$(docker inspect "$cid" 2>/dev/null | python3 -I -c '
 import json, sys
 c = json.load(sys.stdin)[0]; h = c["HostConfig"]
+svc, data, run, parent = sys.argv[1:5]
+mounts = [(m.get("Type"), m.get("Source", ""), m.get("Destination", "")) for m in c.get("Mounts", [])]
+if svc == "app":
+    # Exactly these host folders, at these places, and nothing else bind-mounted (the data folder, the socket folder, the backup parent).
+    binds = sorted((s_, d_) for t, s_, d_ in mounts if t == "bind")
+    want_binds = sorted([(data, "/data"), (run, "/run/app"), (parent, "/mnt/backups")])
+    mount_ok = binds == want_binds and all(t in ("bind", "volume") for t, _, _ in mounts)
+else:
+    # The reader gets no host folder at all: only the in-memory socket volume.
+    mount_ok = all(t == "volume" and d_ == "/run/reader" for t, _, d_ in mounts) and len(mounts) == 1
 checks = {
  "NetworkMode none": h["NetworkMode"] == "none",
  "read-only root filesystem": h["ReadonlyRootfs"] is True,
@@ -95,18 +108,25 @@ checks = {
  "no-new-privileges": any(o.startswith("no-new-privileges") for o in (h.get("SecurityOpt") or [])),
  "no published ports": not (h.get("PortBindings") or {}) and all(not v for v in (c["NetworkSettings"].get("Ports") or {}).values()),
  "not privileged": h.get("Privileged") is False,
- "no Docker socket mounted": not any("docker.sock" in m.get("Source", "") for m in c.get("Mounts", [])),
+ "no Docker socket mounted": not any("docker.sock" in s_ for _, s_, _ in mounts),
  "no added capabilities": not (h.get("CapAdd") or []),
  "not the host PID or IPC namespace": h.get("PidMode") != "host" and h.get("IpcMode") != "host",
+ "mounts are exactly the configured paths": mount_ok,
 }
 for k, v in checks.items(): print(("PASS " if v else "FAIL ") + k)
-')"
+' "$svc" "$DATA" "$RUN" "$PARENT" 2>/dev/null)"; irc=$?
+  if [ "$irc" != 0 ] || [ "$(printf '%s\n' "$res" | grep -c '^\(PASS\|FAIL\) ')" != 10 ]; then bad "$svc: docker inspect failed or could not be parsed (status $irc)"; continue; fi
   while IFS= read -r line; do
     case "$line" in PASS*) ok "$svc: ${line#PASS }" ;; FAIL*) bad "$svc: ${line#FAIL }" ;; esac
   done <<<"$res"
 done
 services="$(dc config --services 2>/dev/null | sort | tr '\n' ' ')"
 [ "$services" = "app reader " ] && ok "the project has only the app and reader services" || bad "unexpected services: $services"
+# The running inventory, not just the config: an upgraded project can still hold the old proxy and net containers.
+if inv="$(docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --format '{{.ID}} {{.Label "com.docker.compose.service"}}' 2>/dev/null)"; then
+  extra="$(printf '%s\n' "$inv" | tiy_unexpected_services | wc -l)"
+  [ "$extra" = 0 ] && ok "no container of project $PROJECT besides app and reader (running or stopped)" || bad "$extra leftover container(s) in project $PROJECT (legacy proxy or net?): docker ps -a --filter label=com.docker.compose.project=$PROJECT"
+else bad "could not list the containers of project $PROJECT"; fi
 
 section "c. Outbound traffic actually denied, from inside each container"
 probe='
@@ -116,7 +136,17 @@ def blocked(f):
     except OSError: return True
     return False
 def tcp(): s = socket.socket(); s.settimeout(3); s.connect(("1.1.1.1", 443))
-def udp(): s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3); s.connect(("1.1.1.1", 53)); s.send(b"x"); s.recv(10)
+def udp():
+    # A UDP send that succeeds proves nothing about being blocked, and a missing reply proves even less. Only an explicit
+    # network-denial error from connect or send counts. Any other outcome (including a clean send) is a FAIL.
+    import errno
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+    try:
+        s.connect(("1.1.1.1", 53)); s.send(b"x")
+    except OSError as e:
+        if e.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EPERM, errno.EACCES, errno.EADDRNOTAVAIL): raise
+        return
+    return
 def dns(): socket.getaddrinfo("example.com", 443)
 def dns_ip6(): s = socket.socket(socket.AF_INET6); s.settimeout(3); s.connect(("2606:4700:4700::1111", 443))
 def abstract():
@@ -170,7 +200,7 @@ section "d. Tailscale: allocation, funnel, other mappings"
 if ! { tailscale serve status --json >"$tmp/serve-now.json" 2>/dev/null && tiy_serve_json_ok "$tmp/serve-now.json"; }; then
   bad "could not read 'tailscale serve status --json', so the mapping, funnel and unchanged-mapping checks cannot run"
 else
-[ "$(tiy_port_state "$tmp/serve-now.json" "$PORT" "$SOCKET")" = ours ] && ok "port $PORT serves only the app's socket" || bad "port $PORT is not mapped to $SOCKET"
+[ "$(tiy_port_state "$tmp/serve-now.json" "$PORT" "$SOCKET" "$host")" = ours ] && ok "port $PORT serves only the app's socket over HTTPS on $host, with no foreground override" || bad "port $PORT is not mapped to $SOCKET"
 [ "$(tiy_funnel_state "$tmp/serve-now.json" "$PORT")" = off ] && ok "funnel is off for port $PORT (serve config)" || bad "funnel is ON for port $PORT"
 if tailscale funnel status 2>/dev/null | grep -E "(:|\s)$PORT\b" | grep -qi "funnel on"; then bad "tailscale funnel status lists port $PORT as public"; else ok "tailscale funnel status does not list port $PORT as public"; fi
 if [ -r "$SERVE_BEFORE" ]; then
@@ -204,8 +234,9 @@ done
 note "also run from another LAN device: nmap -p ${PORTS// /,} <this machine's LAN address> (expect closed or filtered)"
 
 section "f. The app"
-# Every probe sends a login header and a Host, because the app checks Host and login before the session. A probe that
-# lacks the right ones could be refused for the wrong reason. Exact codes are required, and a curl failure is a FAIL.
+# For a unix-socket backend, tailscaled sets Host: localhost and puts the real authority in X-Forwarded-Host, plus
+# X-Forwarded-Proto: https and Tailscale-User-Login. The direct socket probes imitate exactly that. Exact codes are
+# required, and a curl failure is a FAIL.
 probe_code() { # WANT LABEL CURL-ARGS...
   local want="$1" label="$2" got rc; shift 2
   got="$(curl -s --max-time 6 -o /dev/null -w '%{http_code}' --unix-socket "$SOCKET" "$@")"; rc=$?
@@ -215,13 +246,44 @@ probe_code() { # WANT LABEL CURL-ARGS...
 if [ ! -S "$SOCKET" ]; then bad "no socket at $SOCKET"
 elif [ -z "$login" ] || [ -z "$host" ]; then bad "could not read an allowed login and the public host from $ENVFILE, so the identity-based probes cannot run"
 else
-  probe_code 401 "allowed login and right Host but no session: sign-in is required" -H "Host: $host" -H "Tailscale-User-Login: $login" http://app/api/documents
-  probe_code 403 "allowed login but wrong Host header is refused" -H "Host: evil.example" -H "Tailscale-User-Login: $login" http://app/api/documents
-  probe_code 403 "a login that is not on the allow list is refused" -H "Host: $host" -H "Tailscale-User-Login: intruder@example.invalid" http://app/api/documents
-  probe_code 403 "no identity header at all is refused" -H "Host: $host" http://app/api/documents
+  ts_h=(-H "Host: localhost" -H "X-Forwarded-Host: $host" -H "X-Forwarded-Proto: https" -H "Tailscale-User-Login: $login")
+  body_ok() { # the page itself: HTTP 200 and HTML
+    local got rc
+    got="$(curl -s --max-time 6 -o "$tmp/sock-root.html" -w '%{http_code}' --unix-socket "$SOCKET" "${ts_h[@]}" http://app/)"; rc=$?
+    if [ "$rc" = 0 ] && [ "$got" = 200 ] && grep -qiE '<!doctype html|<html' "$tmp/sock-root.html"; then ok "socket as tailscaled would send it: GET / is 200 and HTML"; else bad "socket as tailscaled would send it: GET / gave $got (curl exit $rc), wanted 200 and HTML"; fi
+  }
+  body_ok
+  probe_code 401 "tailscaled-style headers, no session: a protected API route needs sign-in" "${ts_h[@]}" http://app/api/documents
+  probe_code 403 "missing X-Forwarded-Host is refused" -H "Host: localhost" -H "X-Forwarded-Proto: https" -H "Tailscale-User-Login: $login" http://app/api/documents
+  probe_code 403 "wrong X-Forwarded-Host is refused" -H "Host: localhost" -H "X-Forwarded-Host: evil.example:$PORT" -H "X-Forwarded-Proto: https" -H "Tailscale-User-Login: $login" http://app/api/documents
+  probe_code 403 "right X-Forwarded-Host but without the port is refused" -H "Host: localhost" -H "X-Forwarded-Host: ${host%:*}" -H "X-Forwarded-Proto: https" -H "Tailscale-User-Login: $login" http://app/api/documents
+  probe_code 403 "Host other than localhost is refused" -H "Host: $host" -H "X-Forwarded-Host: $host" -H "X-Forwarded-Proto: https" -H "Tailscale-User-Login: $login" http://app/api/documents
+  probe_code 403 "a login that is not on the allow list is refused" -H "Host: localhost" -H "X-Forwarded-Host: $host" -H "X-Forwarded-Proto: https" -H "Tailscale-User-Login: intruder@example.invalid" http://app/api/documents
+  probe_code 403 "no identity header at all is refused" -H "Host: localhost" -H "X-Forwarded-Host: $host" -H "X-Forwarded-Proto: https" http://app/api/documents
+fi
+# The real path, through tailscaled and the published URL, from this host as root (nft drops only the development uid).
+# The page needs an allowed identity, and tailscaled attributes this host's own connections to this node's own identity,
+# which may not be on the allow list. So a 403 or a connection failure here cannot be told from a real fault: it is
+# PENDING-OWNER with the exact browser check, never PASS. Only a 200 HTML page plus a 401 is a PASS; other codes FAIL.
+hostname="${host%:*}"
+real_code() { # PATH OUTFILE -> prints code, sets rrc
+  curl -s --max-time 8 --resolve "$hostname:$PORT:$ts_ip" -o "$2" -w '%{http_code}' "$origin$1" 2>/dev/null; rrc=$?
+}
+if [ -z "$ts_ip" ] || [ -z "$hostname" ]; then
+  pend "real end-to-end: no tailnet address or name here. In a browser on an approved device open $origin/ and expect the sign-in page, then a signed-out $origin/api/documents must show 401."
+else
+  rc1="$(real_code / "$tmp/real-root.html")"; r1=$rrc
+  rc2="$(real_code /api/documents "$tmp/real-api.out")"; r2=$rrc
+  if [ "$r1" = 0 ] && [ "$rc1" = 200 ] && grep -qiE '<!doctype html|<html' "$tmp/real-root.html" && [ "$r2" = 0 ] && [ "$rc2" = 401 ]; then
+    ok "real end-to-end through $origin from this host: GET / is 200 HTML, signed-out /api/documents is 401"
+  elif [ "$r1" != 0 ] || [ "$rc1" = 403 ] || [ "$r2" != 0 ] || [ "$rc2" = 403 ]; then
+    pend "real end-to-end through $origin could not be confirmed from this host (/ gave ${rc1:-none}, /api/documents gave ${rc2:-none}; curl exits $r1/$r2; a 403 usually means this host's own tailnet identity is not on the allow list). Do it in a browser on an approved device: open $origin/ and expect the sign-in page (not 'Forbidden'), and the page must show the sign-in form."
+  else
+    bad "real end-to-end through $origin: GET / gave $rc1 (wanted 200 HTML), /api/documents gave $rc2 (wanted 401)"
+  fi
 fi
 tcode="$(curl -sk --max-time 8 -o /dev/null -w '%{http_code}' "$origin/api/status" 2>/dev/null)"; trc=$?
-if [ "$trc" != 0 ] || [ "${tcode:-000}" = 000 ]; then bad "the tailnet URL did not answer from this host (curl exit $trc)"; else ok "the tailnet URL answers from this host, as root (HTTP $tcode)"; fi
+if [ "$trc" != 0 ] || [ "${tcode:-000}" = 000 ]; then bad "the tailnet URL did not answer from this host (curl exit $trc)"; else ok "the tailnet URL answers /api/status (the exempt route) from this host, as root (HTTP $tcode)"; fi
 
 section "g. No tunnels"
 pgrep -x cloudflared >/dev/null && bad "a cloudflared process is running" || ok "no cloudflared process"

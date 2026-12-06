@@ -67,5 +67,62 @@ t "world-writable / chain" 1 tiy_verify_tree "$tmp/rel" "$me"   # no ceiling: /t
 mkfifo "$tmp/rel/deploy/fifo"
 t "special file"         1 tiy_verify_tree "$tmp/rel" "$me" "$tmp"
 
+# --- path canonicalization and disjointness (round two, destination trust)
+eq "canon dot"      "$(tiy_canon /srv/this-is-you/.)" /srv/this-is-you
+eq "canon dotdot"   "$(tiy_canon /srv/x/../this-is-you//)" /srv/this-is-you
+t "canon relative"  1 tiy_canon srv/x
+t "disjoint ok"     0 tiy_disjoint /srv/this-is-you /srv/this-is-you-staging
+t "disjoint equal"  1 tiy_disjoint /srv/this-is-you /srv/this-is-you
+t "disjoint parent" 1 tiy_disjoint /srv /srv/this-is-you
+t "disjoint child"  1 tiy_disjoint /srv/this-is-you/staging /srv/this-is-you
+t "disjoint dot"    1 tiy_disjoint /srv/this-is-you/. /srv/this-is-you-staging
+t "staging dot-root refused" 1 bash -c '. "$0"; TIY_ROOT=/srv/this-is-you/. tiy_configure staging' "$DEPLOY/lib.sh"
+t "staging prod root refused" 1 bash -c '. "$0"; TIY_ROOT=/srv/this-is-you tiy_configure staging' "$DEPLOY/lib.sh"
+t "staging inside prod refused" 1 bash -c '. "$0"; TIY_ROOT=/srv/this-is-you/staging tiy_configure staging' "$DEPLOY/lib.sh"
+t "staging backups at prod parent refused" 1 bash -c '. "$0"; TIY_BACKUP_PARENT=/mnt/this-is-you tiy_configure staging' "$DEPLOY/lib.sh"
+t "prod inside staging refused" 1 bash -c '. "$0"; TIY_ROOT=/srv/this-is-you-staging/p tiy_configure production' "$DEPLOY/lib.sh"
+t "prod trailing slash refused" 1 bash -c '. "$0"; TIY_ROOT=/srv/p/ tiy_configure production' "$DEPLOY/lib.sh"
+t "prod defaults ok" 0 bash -c '. "$0"; tiy_configure production' "$DEPLOY/lib.sh"
+t "staging defaults ok" 0 bash -c '. "$0"; tiy_configure staging' "$DEPLOY/lib.sh"
+mkdir -p "$tmp/anc/a/b"; chmod 755 "$tmp/anc" "$tmp/anc/a" "$tmp/anc/a/b"
+t "ancestors: world-writable chain without ceiling" 1 tiy_verify_ancestors "$tmp/anc/a/b/new" "$me"
+t "ancestors ok (dest not yet existing)" 0 tiy_verify_ancestors "$tmp/anc/a/b/new/deeper" "$me" "$tmp"
+t "ancestors wrong uid" 1 tiy_verify_ancestors "$tmp/anc/a/b/new" 4242 "$tmp"
+chmod 775 "$tmp/anc/a"
+t "ancestors group-writable parent" 1 tiy_verify_ancestors "$tmp/anc/a/b/new" "$me" "$tmp"
+chmod 755 "$tmp/anc/a"; ln -s "$tmp/anc/a" "$tmp/anc/lnk"
+t "ancestors symlinked parent" 1 tiy_verify_ancestors "$tmp/anc/lnk/b" "$me" "$tmp"
+
+# --- serve foreground, hostname and funnel (round two)
+K=h.ts.net:8450
+printf '{"TCP":{"8450":{"HTTPS":true}},"Web":{"h.ts.net:8450":{"Handlers":{"/":{"Proxy":"unix:/s/app.sock"}}}}}' >"$tmp/ours.json"
+eq "ours with key"        "$(tiy_port_state "$tmp/ours.json" 8450 /s/app.sock $K)" ours
+eq "ours wrong host"      "$(tiy_port_state "$tmp/ours.json" 8450 /s/app.sock other.ts.net:8450)" conflict
+printf '{"TCP":{"8450":{"TCPForward":"x:1"}},"Web":{"h.ts.net:8450":{"Handlers":{"/":{"Proxy":"unix:/s/app.sock"}}}}}' >"$tmp/nohttps.json"
+eq "not https listener"   "$(tiy_port_state "$tmp/nohttps.json" 8450 /s/app.sock $K)" conflict
+printf '{"Foreground":{"sess1":{"TCP":{"8450":{"HTTPS":true}},"Web":{"h.ts.net:8450":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:1"}}}}}}}' >"$tmp/fg.json"
+eq "foreground on port, otherwise free" "$(tiy_port_state "$tmp/fg.json" 8450 /s/app.sock $K)" conflict
+printf '{"TCP":{"8450":{"HTTPS":true}},"Web":{"h.ts.net:8450":{"Handlers":{"/":{"Proxy":"unix:/s/app.sock"}}}},"Foreground":{"s":{"Web":{"h.ts.net:8450":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:1"}}}}}}}' >"$tmp/both.json"
+eq "background ours but foreground shadows" "$(tiy_port_state "$tmp/both.json" 8450 /s/app.sock $K)" conflict
+printf '{"Foreground":{"sess1":{"TCP":{"8443":{"HTTPS":true}}}}}' >"$tmp/fgother.json"
+eq "foreground on another port"  "$(tiy_port_state "$tmp/fgother.json" 8450 /s/app.sock $K)" free
+printf '{"Foreground":{"s":{"AllowFunnel":{"h.ts.net:8450":true}}}}' >"$tmp/fgfunnel.json"
+eq "foreground funnel on" "$(tiy_funnel_state "$tmp/fgfunnel.json" 8450)" on
+eq "funnel off"           "$(tiy_funnel_state "$tmp/ours.json" 8450)" off
+
+# --- legacy services in a compose project
+eq "legacy proxy and net found" "$(printf 'a1 app\nb2 reader\nc3 proxy\nd4 net\n' | tiy_unexpected_services | tr '\n' ' ')" "c3 d4 "
+eq "clean project" "$(printf 'a1 app\nb2 reader\n' | tiy_unexpected_services | wc -l)" 0
+
+# --- firewall rules from several deployments in one transaction (round two)
+r="$(printf '9001 9000\n' | tiy_nft_render 100.64.0.1 fd7a::1 1001)"
+eq "nft single table replacement" "$(printf '%s\n' "$r" | grep -c '^delete table inet tiy$')" 1
+eq "nft keeps defaults and custom port" "$(printf '%s\n' "$r" | grep -c 'tcp dport { 8450, 8451 }')" 2
+eq "nft second uid rule has its own port" "$(printf '%s\n' "$r" | grep -c 'skuid 9001 ip daddr 100.64.0.1 tcp dport { 9000 }')" 1
+r2="$(printf '1001 9000\n1001 8451\n' | tiy_nft_render 100.64.0.1 "" 1001)"
+eq "nft production 9000 survives a later default staging install" "$(printf '%s\n' "$r2" | grep -c 'skuid 1001 ip daddr 100.64.0.1 tcp dport { 8450, 8451, 9000 }')" 1
+eq "nft no ip6 rule without ip6" "$(printf '%s\n' "$r2" | grep -c ip6)" 0
+eq "nft no duplicate ports" "$(printf '1001 8450\n1001 8450\n' | tiy_nft_render 100.64.0.1 "" 1001 | grep -o 8450 | wc -l)" 1
+
 echo "test-helpers: $pass passed, $fail failed"
 [ "$fail" = 0 ]

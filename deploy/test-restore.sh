@@ -66,12 +66,21 @@ if [ -n "$file" ]; then
     printf '%s\n' "$cmp_out" | grep -qx 'COMPARE-COMPLETE 3 checks' || bad "the restore comparison did not print its completion line"
   fi
 
-  # Flip one byte in the middle of a copy. The seal must catch it, and nothing may be restored.
-  X python -I -c 'import shutil,sys; shutil.copyfile(sys.argv[1], "/data/tampered.tiyb"); f=open("/data/tampered.tiyb","r+b"); f.seek(f.seek(0,2)//2); b=f.read(1); f.seek(-1,1); f.write(bytes([b[0]^1])); f.close()' "$file"
-  if [ "$dry" = 1 ]; then echo "DRY-RUN would expect the tampered restore to fail"; else
-    if feed "$PASSPHRASE" python -m this_is_you restore /data/tampered.tiyb --to /data/restore-tampered >/dev/null 2>&1; then bad "a tampered backup was ACCEPTED"; else ok "a backup with one changed byte is refused"; fi
-    left="$(dc exec -T app python -I -c 'import pathlib; p=pathlib.Path("/data/restore-tampered"); print(len(list(p.rglob("*"))) if p.exists() else 0)' 2>/dev/null)"
-    [ "${left:-1}" = 0 ] && ok "nothing was restored from the tampered backup" || bad "the tampered restore left $left item(s) behind"
+  # Flip one byte in the middle of a copy. The mutation itself must succeed, and the restore must fail specifically on the
+  # integrity check (not on a missing file or a wrong passphrase), otherwise this test proves nothing.
+  if [ "$dry" = 1 ]; then X python -I -c 'tamper'; echo "DRY-RUN would require the copy to succeed and the restore to fail with an integrity error"; else
+    if dc exec -T app python -I -c 'import shutil,sys; shutil.copyfile(sys.argv[1], "/data/tampered.tiyb"); f=open("/data/tampered.tiyb","r+b"); f.seek(f.seek(0,2)//2); b=f.read(1); f.seek(-1,1); f.write(bytes([b[0]^1])); f.close()' "$file" >/dev/null 2>&1 \
+       && dc exec -T app python -I -c 'import os,sys; a=os.path.getsize(sys.argv[1]); b=os.path.getsize("/data/tampered.tiyb"); sys.exit(0 if a==b and a>0 and open(sys.argv[1],"rb").read()!=open("/data/tampered.tiyb","rb").read() else 1)' "$file" >/dev/null 2>&1; then
+      ok "a tampered copy of the backup was created (same size, different bytes)"
+      tout="$(printf '%s\n' "$PASSPHRASE" | dc exec -T app python -m this_is_you restore /data/tampered.tiyb --to /data/restore-tampered 2>&1)"; trc=$?
+      if [ "$trc" = 0 ]; then bad "a tampered backup was ACCEPTED"
+      elif printf '%s\n' "$tout" | grep -qiE 'could not be opened|damaged or changed'; then ok "a backup with one changed byte is refused as damaged or changed (the same passphrase restored the original)"
+      else bad "the tampered restore failed, but not with an integrity error (so integrity checking is unproven): $(printf '%s' "$tout" | tail -n1 | cut -c1-120)"; fi
+      left="$(dc exec -T app python -I -c 'import pathlib; p=pathlib.Path("/data/restore-tampered"); print(len(list(p.rglob("*"))) if p.exists() else 0)' 2>/dev/null)"
+      [ "${left:-1}" = 0 ] && ok "nothing was restored from the tampered backup" || bad "the tampered restore left $left item(s) behind"
+    else
+      bad "could not create the tampered copy, so the integrity check was not exercised"
+    fi
   fi
   clean
 fi

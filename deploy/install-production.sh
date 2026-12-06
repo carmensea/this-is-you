@@ -117,7 +117,7 @@ else
   sha="$(printf '%s' "$full_sha" | cut -c1-12)"
 fi
 
-tiy_configure "$mode"
+tiy_configure "$mode" || boot_die "unusable paths or port (see above)."
 
 say() { printf '%s\n' "$*"; }
 step() { printf '\n== %s\n' "$*"; }
@@ -134,6 +134,14 @@ write_file() {
 have() { command -v "$1" >/dev/null 2>&1; }
 
 [ "$dry" = 1 ] && say "DRY RUN: nothing below is changed. Read-only probes still run."
+# Destination trust: every existing ancestor of the root and of the backup parent must be a real directory that only root
+# (or the admin who ran sudo) can write, otherwise the agent could swap a directory entry that root-run units later follow.
+for d in "$ROOT" "$PARENT"; do
+  if problems="$(tiy_verify_ancestors "$d" "$ok_uid" 2>&1)"; then continue; fi
+  if [ "$enforce" = 1 ]; then printf '%s\n' "$problems" >&2; die "$d has an untrusted ancestor (see above). Nothing was changed."; fi
+  printf '%s\n' "$problems" | head -n 3 >&2
+  say "NOTE dry run as a normal user: a real run would REFUSE $d (untrusted ancestor, first few problems above)."
+done
 [ -n "$logins" ] || die "give --allowed-logins (comma-separated tailnet logins allowed to sign in)."
 # An empty parsed list would switch the app's identity check off, so it is refused, as is any entry that is not name@domain.
 logins="$(tiy_validate_logins "$logins")" || die "--allowed-logins must be one or more logins like name@example.com, separated by commas."
@@ -181,7 +189,8 @@ current_serve() {
   echo '{}' >"$serve_now"
 }
 current_serve
-state="$(tiy_port_state "$serve_now" "$PORT" "$SOCKET")"
+pubkey="${origin#https://}"   # host:port, the key Tailscale uses for the Web mapping
+state="$(tiy_port_state "$serve_now" "$PORT" "$SOCKET" "$pubkey")"
 say "tailscale port $PORT: $state"
 [ "$state" != conflict ] || die "tailscale already uses port $PORT for something else. Nothing was changed. Choose another port with TIY_PORT, or look with: tailscale serve status"
 for p in "$TIY_PROD_PORT" "$TIY_STAGING_PORT"; do
@@ -293,35 +302,38 @@ render_env | write_file "$ENVFILE" 0600 root:root
 
 # ---------------------------------------------------------------- 6. build and start
 step "6. Build and start (neither container gets a network)"
+# An earlier version of this project also ran "proxy" and "net" containers (a Tailscale proxy with its state and key). The
+# new compose file no longer has them, so compose would leave them running as orphans. Retire every container of this
+# project that is not app or reader. Volumes are kept (they may hold the old node's state); the node itself must be
+# removed in the Tailscale admin console.
+if [ "$dry" = 1 ]; then
+  say "DRY-RUN would run: docker ps -a --filter label=com.docker.compose.project=$PROJECT, then docker rm -f every container whose service is not app or reader (legacy proxy, net)"
+elif have docker; then
+  legacy="$(docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --format '{{.ID}} {{.Label "com.docker.compose.service"}}' | tiy_unexpected_services)" || die "could not list the containers of project $PROJECT."
+  if [ -n "$legacy" ]; then
+    say "retiring legacy containers of project $PROJECT: $(echo $legacy)"
+    # shellcheck disable=SC2086
+    docker rm -f $legacy >/dev/null || die "could not remove the legacy containers."
+    say "NOTE the old proxy may still be listed as a device in the Tailscale admin console and its state volume may remain: remove the device there, and review with: docker volume ls --filter label=com.docker.compose.project=$PROJECT"
+  fi
+fi
 if [ "$dry" = 1 ]; then
   say "DRY-RUN would run: docker compose -p $PROJECT --env-file $ENVFILE -f $RELEASE/compose.yaml build"
-  say "DRY-RUN would run: docker compose -p $PROJECT --env-file $ENVFILE -f $RELEASE/compose.yaml up -d --wait --wait-timeout 300"
+  say "DRY-RUN would run: docker compose -p $PROJECT --env-file $ENVFILE -f $RELEASE/compose.yaml up -d --remove-orphans --wait --wait-timeout 300"
 else
   dc build
-  dc up -d --wait --wait-timeout 300 || { dc ps; die "the stack did not become healthy. See: docker compose -p $PROJECT logs"; }
+  dc up -d --remove-orphans --wait --wait-timeout 300 || { dc ps; die "the stack did not become healthy. See: docker compose -p $PROJECT logs"; }
   say "healthy"
 fi
 
 # ---------------------------------------------------------------- 7. nftables
 step "7. Firewall rule: the development account cannot connect to the app over the tailnet interface"
+# One table, rendered from every installed deployment (a file per project in /etc/tiy/deployments.d holding "UID PORT")
+# plus the default ports and this run's, so installing one deployment never removes the other's rule. The file is applied
+# by a single nft -f, which is one atomic transaction (the old table is replaced, never absent in between).
+DEPLOY_D=/etc/tiy/deployments.d
 nft_content() {
-  local v6="" nft_ports
-  nft_ports="$(tiy_ports | sed 's/ /, /g')"
-  if [ -n "$ts_ip6" ]; then
-    v6="    meta skuid $agent_uid ip6 daddr $ts_ip6 tcp dport { $nft_ports } counter drop comment \"no development-agent access to the app\""
-  fi
-  cat <<NFT
-# Managed by deploy/install-production.sh. Own table only: other rules are never flushed or touched.
-table inet tiy
-delete table inet tiy
-table inet tiy {
-  chain output {
-    type filter hook output priority 0; policy accept;
-    meta skuid $agent_uid ip daddr $ts_ip4 tcp dport { $nft_ports } counter drop comment "no development-agent access to the app"
-$v6
-  }
-}
-NFT
+  { cat "$DEPLOY_D"/* 2>/dev/null || true; echo "$agent_uid $PORT"; } | tiy_nft_render "$ts_ip4" "$ts_ip6" "$agent_uid"
 }
 unit_nft() {
   cat <<UNIT
@@ -334,18 +346,22 @@ Before=tailscaled.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f $NFT_FILE
+ExecReload=/usr/sbin/nft -f $NFT_FILE
 ExecStop=/usr/sbin/nft delete table inet tiy
 
 [Install]
 WantedBy=multi-user.target
 UNIT
 }
-run install -d -m 0755 -o root -g root /etc/tiy
+run install -d -m 0755 -o root -g root /etc/tiy "$DEPLOY_D"
+echo "$agent_uid $PORT" | write_file "$DEPLOY_D/$PROJECT" 0644 root:root
 nft_content | write_file "$NFT_FILE" 0644 root:root
 unit_nft | write_file "/etc/systemd/system/$NFT_UNIT" 0644 root:root
-if [ "$dry" = 1 ]; then say "DRY-RUN would run: nft -c -f $NFT_FILE (syntax check), systemctl daemon-reload, systemctl enable $NFT_UNIT, systemctl restart $NFT_UNIT"; else
+if [ "$dry" = 1 ]; then say "DRY-RUN would run: nft -c -f $NFT_FILE (syntax check), systemctl daemon-reload, systemctl enable $NFT_UNIT, systemctl reload-or-restart $NFT_UNIT"; else
   nft -c -f "$NFT_FILE" || die "the nftables rule did not pass its syntax check. Nothing was applied."
-  systemctl daemon-reload; systemctl enable "$NFT_UNIT" >/dev/null; systemctl restart "$NFT_UNIT"
+  systemctl daemon-reload; systemctl enable "$NFT_UNIT" >/dev/null
+  # reload-or-restart: an active unit re-applies the file in place (atomic); only a stopped one is started.
+  systemctl reload-or-restart "$NFT_UNIT"
 fi
 
 # ---------------------------------------------------------------- 7b. local checks, BEFORE anything is published
@@ -366,7 +382,7 @@ fi
 # ---------------------------------------------------------------- 8. publish
 step "8. Publish on the tailnet, port $PORT only"
 current_serve
-state="$(tiy_port_state "$serve_now" "$PORT" "$SOCKET")"
+state="$(tiy_port_state "$serve_now" "$PORT" "$SOCKET" "$pubkey")"
 case "$state" in
   conflict) die "tailscale started using port $PORT while this ran. Nothing was published." ;;
   ours) say "already published: $origin" ;;
@@ -377,8 +393,8 @@ esac
 if [ "$dry" = 0 ]; then
   # Read it back: exactly our one mapping on this port, and Funnel off.
   current_serve
-  [ "$(tiy_port_state "$serve_now" "$PORT" "$SOCKET")" = ours ] || die "after publishing, port $PORT is not mapped to exactly $SOCKET. Check: tailscale serve status"
-  say "port $PORT maps to exactly $SOCKET"
+  [ "$(tiy_port_state "$serve_now" "$PORT" "$SOCKET" "$pubkey")" = ours ] || die "after publishing, port $PORT is not mapped (HTTPS, on $pubkey, no foreground override) to exactly $SOCKET. Check: tailscale serve status"
+  say "port $PORT maps to exactly $SOCKET on $pubkey over HTTPS"
   [ "$(tiy_funnel_state "$serve_now" "$PORT")" = off ] || die "Funnel is on for port $PORT. Run: tailscale funnel --https=$PORT off"
   say "funnel is off for port $PORT"
 else
