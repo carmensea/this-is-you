@@ -107,9 +107,81 @@ def test_default_https_port_in_forwarded_host_is_handled_as_before(tmp_path):
         _stop(process)
 
 
-def test_the_app_page_and_sign_in_work_through_the_proxy_headers(served):
-    with _client(served) as c:
-        assert c.post("/api/auth/login", headers={**PROXIED, **CLIENT_HEADERS, "origin": ORIGIN}, json={"passphrase": "x"}).status_code != 403
+PASSPHRASE = "fictional correct horse battery"
+LOGIN = {"x-this-is-you-client": "1", "origin": ORIGIN}
+
+
+def test_the_whole_signed_in_flow_works_through_the_proxy_headers(tmp_path):
+    from .conftest import make_pdf
+
+    web = tmp_path / "web"
+    (web / "assets").mkdir(parents=True)
+    (web / "index.html").write_text("<!doctype html><title>Fictional app</title><script src=\"/assets/app.js\"></script>")
+    (web / "assets" / "app.js").write_text("console.log('fictional');")
+    # The passphrase is set the way an operator does it, with the CLI against the same data dir, before the service starts.
+    env = _env(tmp_path, tmp_path / "unused.sock", THIS_IS_YOU_WEB_DIR=str(web))
+    done = subprocess.run([sys.executable, "-I", "-m", "this_is_you", "set-passphrase"], env=env, input=PASSPHRASE + "\n", capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    process, sock = _start(tmp_path, THIS_IS_YOU_WEB_DIR=str(web))
+    try:
+        pdf = make_pdf("Fictional round trip")
+        with _client(sock) as c:
+            page = c.get("/", headers=PROXIED)
+            assert page.status_code == 200 and "Fictional app" in page.text
+            assert c.get("/assets/app.js", headers=PROXIED).status_code == 200
+            assert c.get("/api/documents", headers=PROXIED).status_code == 401  # Not signed in yet.
+
+            wrong = c.post("/api/auth/login", headers={**PROXIED, **LOGIN}, json={"passphrase": "not the passphrase at all"})
+            assert wrong.status_code in (401, 429) and "set-cookie" not in wrong.headers
+            login = c.post("/api/auth/login", headers={**PROXIED, **LOGIN}, json={"passphrase": PASSPHRASE})
+            assert login.status_code == 204
+            cookie = login.headers["set-cookie"]
+            name = "__Host-tiy_session_8450"
+            assert cookie.startswith(name + "=")
+            attrs = {part.strip().lower() for part in cookie.split(";")[1:]}
+            assert {"secure", "httponly", "samesite=strict", "path=/"} <= attrs and not any(a.startswith("domain") for a in attrs)
+            token = cookie.split(";")[0].split("=", 1)[1]
+            signed_in = {**PROXIED, "cookie": f"{name}={token}"}  # httpx would not send a Secure cookie over this plain socket.
+            write = {**signed_in, **LOGIN, "content-type": "application/pdf", "x-original-filename": "round-trip.pdf"}
+
+            assert c.post("/api/documents", headers={**write, "origin": "https://evil.example"}, content=pdf).status_code == 403
+            assert c.post("/api/documents", headers={k: v for k, v in write.items() if k != "x-this-is-you-client"}, content=pdf).status_code == 403
+            upload = c.post("/api/documents", headers=write, content=pdf)
+            assert upload.status_code == 201, upload.text
+            doc = upload.json()["document"]
+
+            listed = c.get("/api/documents", headers=signed_in)
+            assert listed.status_code == 200 and [d["id"] for d in listed.json()["documents"]] == [doc["id"]]
+
+            inline = c.get(doc["content_url"], headers=signed_in)
+            assert inline.status_code == 200 and inline.content == pdf
+            assert inline.headers["content-type"] == "application/pdf" and inline.headers["content-disposition"].startswith("inline")
+            assert "default-src 'none'" in inline.headers["content-security-policy"]
+            download = c.get(doc["content_url"] + "?download=true", headers=signed_in)
+            assert download.status_code == 200 and download.content == pdf
+            assert download.headers["content-disposition"].startswith("attachment") and "round-trip.pdf" in download.headers["content-disposition"]
+            assert "default-src 'none'" in download.headers["content-security-policy"]
+
+            # The same requests without the right forwarded host, or without an allowed login, are refused before anything is read.
+            bad_host = {**signed_in, "x-forwarded-host": "evil.example"}
+            assert c.get("/", headers=bad_host).status_code == 403
+            assert c.get(doc["content_url"], headers=bad_host).status_code == 403
+            assert c.post("/api/auth/login", headers={**bad_host, **LOGIN}, json={"passphrase": PASSPHRASE}).status_code == 403
+            assert c.post("/api/documents", headers={**write, "x-forwarded-host": "evil.example"}, content=pdf).status_code == 403
+            for login_header in ({}, {"tailscale-user-login": "eve@example.com"}):
+                with _client(sock, login=None) as stranger:
+                    h = {**signed_in, **login_header}
+                    assert stranger.get("/", headers=h).status_code == 403
+                    assert stranger.get("/api/documents", headers=h).status_code == 403
+                    assert stranger.get(doc["content_url"], headers=h).status_code == 403
+                    assert stranger.post("/api/auth/login", headers={**h, **LOGIN}, json={"passphrase": PASSPHRASE}).status_code == 403
+            assert c.get("/", headers={"host": "localhost"}).status_code == 403  # Not what tailscaled sends.
+
+            out = c.post("/api/auth/logout", headers={**signed_in, **LOGIN})
+            assert out.status_code == 204
+            assert c.get("/api/documents", headers=signed_in).status_code == 401  # The old token no longer works.
+    finally:
+        _stop(process)
 
 
 def test_forwarded_host_is_ignored_over_tcp(data_dir):
