@@ -1,11 +1,11 @@
 # Production deployment. docs/deployment.md explains every choice and how to run it.
 #
-#   tailnet --HTTPS--> [host tailscaled: tailscale serve] --unix socket--> [app]  --socket + one open file--> [reader]
-#                       the host's own tailscale, port 8450               no network at all                    no network, no archive
+#   tailnet --HTTPS--> [own tailscaled for this deployment: serve, 443] --unix socket--> [app]  --socket + one open file--> [reader]
+#                       a private node (userspace networking), own hostname   no network at all                    no network, no archive
 #
 # Neither container has a network. Both use network_mode: none, which the kernel enforces: they have a loopback and
 # nothing else. The app listens only on a unix socket in a host folder that only root and the app can enter, and the
-# host's tailscaled publishes that socket to the tailnet. No Tailscale key or state is held in any container, no port is
+# deployment's own tailscaled (a separate tailnet node) publishes that socket to the tailnet. No Tailscale key or state is held in any container, no port is
 # published, and nothing here can call out. Tailscale Funnel, which would publish to the internet, is never enabled:
 # deploy/install-production.sh checks that.
 #

@@ -3,13 +3,12 @@
 # It only looks. It changes nothing, and prints FAIL for anything that account could reach.
 #   sudo -u agent deploy/check-isolation.sh [ROOT] [BACKUP_DRIVE]
 # It works on its own, before or after the deployment exists. It also checks the staging root beside ROOT, the app's
-# unix socket, and the app's tailnet ports, given in TIY_PORTS (space separated; the installer derives them from the
-# recorded archive deployments). Without TIY_PORTS no port is asserted, since an unrecorded port may belong to another app.
-# Output holds no record data.
+# unix socket, and the deployment's own Tailscale node (its state directory and control socket, given in TIY_TS_SOCK; the
+# node runs in userspace networking, so it has no host interface to dial). Output holds no record data.
 ROOT="${1:-/srv/this-is-you}"
 BACKUPS="${2:-/mnt/this-is-you/backup-drive}"
 STAGING="${TIY_STAGING_ROOT:-${ROOT}-staging}"
-PORTS="${TIY_PORTS:-}"
+TS_SOCK="${TIY_TS_SOCK:-$ROOT/tailscale/tailscaled.sock}"
 failed=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1"; failed=1; }
@@ -51,16 +50,24 @@ except OSError as e:
   esac
 done
 
-# The tailnet address of this very machine, on the app's ports. The firewall rule from install-production.sh drops these.
-ts_ip="${TIY_TS_IP:-$(tailscale ip -4 2>/dev/null | head -n1)}"
-if [ -n "$ts_ip" ]; then
-  for port in $PORTS; do
-    if timeout 4 bash -c "exec 3<>/dev/tcp/$ts_ip/$port" 2>/dev/null; then fail "can connect to $ts_ip:$port"; else pass "cannot connect to $ts_ip:$port"; fi
-  done
-else
-  echo "NOTE no tailscale address found, so the tailnet port check was skipped."
-fi
-[ -n "$PORTS" ] || echo "NOTE no TIY_PORTS given, so no tailnet port was asserted unreachable."
+# The deployment's own tailscaled control socket (in a root-only directory). Whoever can open it controls the node.
+for sock in "$TS_SOCK" "$STAGING/tailscale/tailscaled.sock"; do
+  result="$(python3 -I -c '
+import errno, socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(3)
+try:
+    s.connect(sys.argv[1]); print("CONNECTED")
+except OSError as e:
+    print(errno.errorcode.get(e.errno, "OTHER"))
+' "$sock" 2>/dev/null)"
+  case "$result" in
+    CONNECTED) fail "can connect to the tailscaled control socket $sock" ;;
+    EACCES|EPERM) pass "tailscaled control socket $sock refused (permission denied)" ;;
+    ENOENT) pass "tailscaled control socket $sock is not reachable (nothing there, or the folder is hidden)" ;;
+    *) fail "tailscaled control socket $sock gave an unexpected answer: ${result:-none}" ;;
+  esac
+done
+echo "NOTE the archive's node uses userspace networking: it has no network interface on this machine, so this account cannot dial it. Whether this machine's OWN tailnet identity may reach it is the owner's ACL (docs/tailscale-acl.md); verify-readiness.sh reports that as PENDING-OWNER."
 
 # Can this account change what tailscale publishes? Read only: it looks at who the operator is. It changes nothing.
 if command -v tailscale >/dev/null 2>&1; then
