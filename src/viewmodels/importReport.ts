@@ -21,7 +21,7 @@ const READING: Partial<Record<NonNullable<ImportReportItem['extraction_status']>
   pending: 'Reading has not started.',
   running: 'Being read now.',
   extracted: 'Read.',
-  image_only: 'Not read: scanned pages have no text, and text recognition is not part of this version.',
+  image_only: 'Not read: the scanned pages have no text, and text recognition on this computer could not read them.',
   encrypted: 'Not read: password protected.',
   no_text: 'Not read: no text was found.',
   failed: 'Reading failed.',

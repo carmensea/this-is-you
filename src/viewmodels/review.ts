@@ -17,6 +17,9 @@ type Item = { status: string; conf: string; edited: boolean };
 export const REJECTED_TEXT =
   'Rejected. Left out of your verified records, and kept here and in the review history. Restore it to decide again.';
 
+/** The reader starts every note about a value it read from a scanned page with these words. */
+const readByOcr = (notes: string[] | undefined) => !!notes?.some((n) => n.startsWith('Read by OCR'));
+
 function realLineStatus(observations: LabObservation[], id: string): string {
   const o = observations.find((x) => x.id === id);
   if (!o) return '';
@@ -25,7 +28,7 @@ function realLineStatus(observations: LabObservation[], id: string): string {
   if (o.verification_status === 'verified')
     return 'Accepted by you. Shown in Biomarkers if it has a collection date and an exact number.';
   if (o.verification_status === 'rejected') return REJECTED_TEXT;
-  return o.confidence ? `Proposed, not verified · ${o.confidence} confidence` : 'Not yet accepted';
+  return o.confidence ? `Proposed, not verified · ${o.confidence} confidence${readByOcr(o.issues) ? ' · read by OCR' : ''}` : 'Not yet accepted';
 }
 
 function realLineEditedText(observations: LabObservation[], id: string): string {
@@ -92,7 +95,7 @@ function realStatusText(real: DocumentReview, key: MetadataFieldKey): string {
   if (f.state === 'corrected') return 'Corrected by you';
   if (f.state === 'not_stated') return 'You marked this as not stated in the document';
   if (!f.proposal) return 'Nothing was found. Enter it, or mark it as not stated.';
-  return `Proposed, not verified · ${f.proposal.confidence} confidence`;
+  return `Proposed, not verified · ${f.proposal.confidence} confidence${readByOcr([f.proposal.reason]) ? ' · read by OCR' : ''}`;
 }
 
 /** What only a real document's detail has: its evidence, its editor, and "not stated". */

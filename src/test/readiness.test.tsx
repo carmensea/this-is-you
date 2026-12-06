@@ -360,7 +360,7 @@ describe('the import report', () => {
     await act(async () => { await store.imports.receive([file('Records/scan.pdf')]); });
     expect(container.textContent).toContain('Stored, scanned, not read');
     expect(container.textContent).toContain('Stored unchanged.');
-    expect(container.textContent).toContain('text recognition is not part of this version');
+    expect(container.textContent).toContain('text recognition on this computer could not read them');
     expect(container.textContent).toContain('None verified yet.');
   });
   it('filters by what happened', async () => {

@@ -585,6 +585,13 @@ describe('the review table', () => {
     expect(container.textContent).toContain('Source, page 1, line 4: "LDL Cholesterol 118 mg/dL <100"');
     expect(container.textContent).toContain('Proposed, not verified · low confidence');
   });
+  it('says when a result was read by OCR from a scanned page, and still shows the doubt', () => {
+    const note = 'Read by OCR from a scanned page. Check every character against the original.';
+    const { container } = open([proposed({ issues: [note], confidence: 'low' })]);
+    openRow();
+    expect(container.textContent).toContain('Proposed, not verified · low confidence · read by OCR');
+    expect(container.textContent).toContain(note);
+  });
   it('accepts and rejects individual results', async () => {
     const row = proposed();
     const { backend } = open([row]);
@@ -778,7 +785,7 @@ describe('the review table', () => {
     it('shows a file with nothing read as a document to view, not an empty review', () => {
       openFromList([], docDto({ extraction_status: 'image_only' }));
       expect(screen.getByRole('region', { name: 'Original document' })).toBeTruthy();
-      expect(screen.getByRole('region', { name: 'This document' }).textContent).toContain('Image-only PDF: it has no readable text');
+      expect(screen.getByRole('region', { name: 'This document' }).textContent).toContain('Image-only PDF: it has no text layer');
       expect(rowsShown()).toHaveLength(0);
       expect(screen.queryByText(/No measurements were recognized/)).toBeNull();
       expect(screen.getByRole('button', { name: 'Read again with the current reader' })).toBeTruthy();
