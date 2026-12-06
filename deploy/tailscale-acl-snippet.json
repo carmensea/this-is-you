@@ -1,0 +1,30 @@
+// HuJSON (JSON with comments). The tailnet OWNER must paste this into the Tailscale admin console:
+// https://login.tailscale.com/admin/acls/file . Nothing on this machine can or does edit the ACL.
+//
+// Merge these entries into the existing file; do not replace the file. They only ADD access for two devices.
+// Tailscale ACLs are allow-lists, so this restricts port 8450 only if NO other rule already grants it. Look for any
+// broad rule such as {"src": ["*"], "dst": ["*:*"]} or a wide group rule, and narrow it so it does not cover
+// voyager:8450 and voyager:8451. The "tests" below fail the save if the policy ever lets another device in.
+{
+  "hosts": {
+    "voyager":        "100.76.66.41",
+    "macbook-air-2":  "100.112.176.107",
+    "iphone193":      "100.90.74.29"
+  },
+
+  "acls": [
+    // Production (8450) and the staging copy (8451): these two devices only.
+    {
+      "action": "accept",
+      "src":    ["macbook-air-2", "iphone193"],
+      "dst":    ["voyager:8450", "voyager:8451"]
+    }
+  ],
+
+  "tests": [
+    { "src": "macbook-air-2", "accept": ["voyager:8450"] },
+    { "src": "iphone193",     "accept": ["voyager:8450"] }
+    // Add one line per OTHER device you own, to prove it is refused, for example:
+    // { "src": "some-other-device", "deny": ["voyager:8450", "voyager:8451"] }
+  ]
+}

@@ -43,7 +43,7 @@ Open **http://127.0.0.1:5180**. Use that address rather than `localhost`, so ano
 | `npm run perf -- --label X` | Browser timings and checks on synthetic archives, about 30 minutes, written to `tools/perf/results/` (needs Chrome and a prior build) |
 | `npm run perf:compare -- <old dist> <new dist>` | Alternates two builds to judge a change, about 15 minutes |
 | `npm run deploy:https-flow` | The app in production mode in Chrome, through an HTTPS proxy like `tailscale serve`, on a fictional archive |
-| `deploy/test/verify-vm.sh PHASE` | The Compose deployment on a real Linux machine, with attacks and crashes. **Wipes `/srv/this-is-you`: throwaway machines only.** |
+| `deploy/test/verify-vm.sh PHASE` | The older proxy-based Compose deployment on a throwaway Linux machine (needs updating for the socket design). **Wipes `/srv/this-is-you`: throwaway machines only.** |
 | `npm run readiness:recovery` | An import killed between saving a file and recording it, in Chrome, on a fictional archive: restarts, resuming, and the report against Documents |
 | `npm run readiness:delete` | Deleting a document in Chrome on a fictional archive: asking first, what goes, what stays, and a restart |
 | `npm run readiness:worker` | The shared PDF worker in Chrome on fictional PDFs: rapid switching, cancelling, failed files, killed workers, slow files, Stop and worker lifetime. About 7 minutes. Needs a prior build. |
@@ -56,7 +56,7 @@ Open **http://127.0.0.1:5180**. Use that address rather than `localhost`, so ano
 
 To run it on an always-on Linux machine, reached privately through Tailscale, see **[docs/deployment.md](docs/deployment.md)**: Docker Compose, encrypted backups, updates, disaster recovery, and what must be checked on real hardware. Tested results are in [docs/reports/](docs/reports/).
 
-**Not yet verified on the actual mini PC.** So far this has run only on an Ubuntu 24.04 ARM64 virtual machine with a stand-in proxy and fictional records. Real Tailscale and x86_64 hardware testing are still outstanding, so do not trust it with real records until that checklist passes.
+**Not yet verified on the actual mini PC.** So far this has run only on an Ubuntu 24.04 ARM64 virtual machine with a stand-in proxy and fictional records. The design has since changed (the host's Tailscale publishes a unix socket, and neither container has a network), and a staging run on the real machine with synthetic data is the next step: `deploy/install-production.sh --staging`. Real devices, real disks and the Tailscale ACL are still outstanding, so do not trust it with real records until that checklist passes.
 
 ## Where your documents live
 
@@ -367,8 +367,8 @@ backend/
     api/            HTTP routes
   tests/
 tools/          perf/: browser timings. readiness/: the whole workflow on a messy fictional folder.
-deploy/        Compose support files, host setup, the isolation check and the Linux test
-docs/deployment.md  Self-hosting, updates and disaster recovery
+deploy/        Installer, readiness and isolation checks, restore test, Tailscale ACL snippet, the Linux test
+docs/deployment.md  Self-hosting, updates and disaster recovery (docs/operations-quickstart.md: the short version)
 docs/threat-model.md  Who this defends against, how, and what it cannot stop
 docs/data-model.md  How future record types will attach to documents
 src/
