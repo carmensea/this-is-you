@@ -162,3 +162,29 @@ MISSING_UNIT = ["Laboratory Report", "Collected: 2021-01-05", "Glucose 90 65-99"
 AMBIGUOUS_ROWS = ["Laboratory Report", "Collected: 03/11/2020", "TSH <0.01 mIU/L 0.45-4.50", "Hemoglobin 14,2 g/dL 13.0-17.7", "Glucose 91 88 mg/dL 65-99", "Sodium 140 ng/dL 134-144"]
 NOT_RESULTS = ["Page 1 of 2", "Phone 555-123-4567", "DOB: 02/14/1971", "Patient ID 12345", "Suite 100", "Age 53", "Account 88 mg/dL", "Order 12 13-14 mg/dL", "We looked at 3 things today."]
 UNKNOWN_TEST = ["Laboratory Report", "Collected: 2021-01-05", "Fictional Marker Alpha 12 ng/mL 5-20"]
+
+
+# ---- Scans. A page drawn as a picture, so the PDF has no text layer at all.
+def scan_image(lines: list[str], size: int = 30, noise: int = 0):
+    """A fictional report page as a grey picture at 150 dpi (US Letter). Needs Pillow."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    page = Image.new("L", (1275, 1650), 255)
+    draw, font, y = ImageDraw.Draw(page), ImageFont.load_default(size), 120
+    for line in lines:
+        draw.text((100, y), line, fill=0, font=font)
+        y += size + 18
+    if noise:
+        import random
+
+        rng = random.Random(7)
+        page.putdata([rng.randrange(256) if rng.random() < noise else p for p in page.getdata()])
+    return page
+
+
+def scanned_pdf(*pages: list[str] | object, size: int = 30) -> bytes:
+    """An image-only PDF. Each page is a list of lines to draw, or a ready-made PIL image."""
+    images = [p if hasattr(p, "save") else scan_image(p, size) for p in pages]
+    out = io.BytesIO()
+    images[0].save(out, "PDF", resolution=150, save_all=True, append_images=images[1:])
+    return out.getvalue()

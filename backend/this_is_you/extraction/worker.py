@@ -6,6 +6,7 @@ to a status word so that document content cannot reach a log through a traceback
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import resource
@@ -17,7 +18,13 @@ from collections.abc import Callable
 from datetime import date
 
 EXIT_MEMORY = 71
+EXIT_TIMEOUT = 72
 MIN_TEXT_CHARS = 20  # Fewer than this on a page counts as no text: scans often carry a stray mark or two.
+
+
+# What the watchdog needs to know. While scanned pages are being recognized, "fallback" holds a finished reading of
+# everything else, so a limit hit there costs only the scanned pages.
+GUARD: dict = {"fallback": None, "done": False, "wall_deadline": None, "cpu_limit": None}
 
 
 def resident_bytes() -> Callable[[], int]:
@@ -39,23 +46,52 @@ def resident_bytes() -> Callable[[], int]:
         return lambda: now if (now := peak() * 1024) > inherited else 0
 
 
+def _stop(code: int, reason: str) -> None:
+    """Ends the process. If a text-only reading is ready, that is the answer, with the reason scanned pages were not read."""
+    fallback = GUARD["fallback"]
+    if fallback is not None and not GUARD["done"]:
+        GUARD["done"] = True
+        data = json.dumps({**fallback, "ocr_note": reason}).encode()
+        try:
+            while data:
+                data = data[os.write(1, data):]
+        except OSError:
+            pass
+        os._exit(0)
+    os._exit(code)
+
+
 def apply_limits(limits: dict) -> None:
     """Called before touching the file. Limits that this OS does not enforce are backstopped elsewhere."""
     seconds, memory = limits["cpu_seconds"], limits["memory_bytes"]
-    resource.setrlimit(resource.RLIMIT_CPU, (seconds, seconds + 2))
+    ocr = limits.get("ocr_pages", 0) > 0
+    # Recognizing scanned pages gets its own allowance, on top of the ordinary one. The watchdog holds the ordinary
+    # part to its own number until recognizing starts, and the operating system holds the whole to the total.
+    total = seconds + (limits.get("ocr_cpu_seconds", 0) if ocr else 0)
+    address = max(memory, limits.get("ocr_address_bytes", 0)) if ocr else memory  # onnxruntime reserves far more than it uses.
+    resource.setrlimit(resource.RLIMIT_CPU, (total, total + 2))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))  # A core dump would hold document text.
     resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))  # May not write to any file.
     try:
-        resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
+        resource.setrlimit(resource.RLIMIT_AS, (address, address))
     except (ValueError, OSError):
         pass  # macOS does not support this limit, so the watchdog below covers it.
 
     resident = resident_bytes()
+    if ocr:
+        GUARD["cpu_limit"] = seconds
+    if limits.get("wall_seconds"):
+        GUARD["wall_deadline"] = time.monotonic() + limits["wall_seconds"]
 
     def watchdog() -> None:
         while True:
-            if resident() > memory:
-                os._exit(EXIT_MEMORY)
+            if not GUARD["done"]:
+                if resident() > memory:
+                    _stop(EXIT_MEMORY, "Text recognition stopped at the memory limit, so scanned pages were not read.")
+                if GUARD["wall_deadline"] is not None and time.monotonic() > GUARD["wall_deadline"]:
+                    _stop(EXIT_TIMEOUT, "Text recognition stopped at the time limit, so some scanned pages were not read.")
+                if GUARD["cpu_limit"] is not None and time.process_time() > GUARD["cpu_limit"]:
+                    _stop(EXIT_TIMEOUT, "Text recognition stopped at the processor time limit, so some scanned pages were not read.")
             time.sleep(0.05)
 
     threading.Thread(target=watchdog, daemon=True).start()
@@ -89,12 +125,10 @@ def _has_image(page) -> bool:
 def read_pdf(source, limits: dict, today: date) -> dict:
     from pypdf import PdfReader
 
-    from .lab_rows import has_results_table, parse_lab_rows
-    from .rules import find_patient, propose_all
-
-    summary: dict = {"status": "failed", "page_count": None, "pages_read": 0, "pages_with_text": 0, "pages_failed": 0, "truncated": False, "text_sha256": None, "proposals": [], "lab_rows": [], "patient": None}
+    summary: dict = {"status": "failed", "page_count": None, "pages_read": 0, "pages_with_text": 0, "pages_failed": 0, "truncated": False, "text_sha256": None, "proposals": [], "lab_rows": [], "patient": None, "ocr_pages": [], "ocr_note": None}
+    data = source.read()
     try:
-        reader = PdfReader(source, strict=False)
+        reader = PdfReader(io.BytesIO(data), strict=False)
         if reader.is_encrypted:
             return {**summary, "status": "encrypted"}
         page_count = len(reader.pages)
@@ -105,7 +139,8 @@ def read_pdf(source, limits: dict, today: date) -> dict:
         return summary
 
     pages: list[tuple[int, str]] = []
-    images, chars, failed = 0, 0, 0
+    scanned: list[int] = []  # Pages that are only a picture, in order.
+    chars, failed = 0, 0
     to_read = min(page_count, limits["max_pages"])
     truncated = page_count > to_read
     for number in range(to_read):
@@ -125,33 +160,112 @@ def read_pdf(source, limits: dict, today: date) -> dict:
             chars += len(text)
             pages.append((number + 1, text))
         elif _has_image(page):
-            images += 1
+            scanned.append(number + 1)
 
-    summary.update(pages_read=to_read, pages_with_text=len(pages), pages_failed=failed, truncated=truncated)
+    summary.update(pages_read=to_read, pages_failed=failed, truncated=truncated)
+    wanted = limits.get("ocr_pages", 0)
+    note = None
+    if scanned and wanted > 0:
+        # Everything that has text is finished first, so that a limit hit while recognizing costs only the scanned pages.
+        GUARD["fallback"] = _finish(dict(summary), reader, pages, [], len(scanned), today)
+        found, note = _recognize(data, scanned, wanted, limits, chars)
+        GUARD["fallback"] = None
+        pages = sorted(pages + found)
+        ocr_numbers = [n for n, _ in found]
+        failed += len(scanned) - len(found)
+        summary.update(pages_failed=failed)
+    else:
+        ocr_numbers = []
+        note = None if not scanned else "Text recognition is turned off, so scanned pages were not read."
+    result = _finish(summary, reader, pages, ocr_numbers, len(scanned), today)
+    # A scanned document nothing could be made of stays "not read", with the reason, and its original is untouched.
+    patient = result["patient"] or {}
+    if ocr_numbers and not result["proposals"] and not result["lab_rows"] and not patient.get("names") and not patient.get("births"):
+        result.update(status="image_only", ocr_pages=[], pages_with_text=0, text_sha256=None, ocr_note="Text recognition found text on the scanned pages but nothing it could recognize as a report.")
+    elif note or (scanned and not ocr_numbers):
+        result["ocr_note"] = note or "Text recognition found no readable text on the scanned pages."
+    return result
+
+
+def _recognize(data: bytes, scanned: list[int], wanted: int, limits: dict, chars: int) -> tuple[list[tuple[int, str]], str | None]:
+    """Reads the scanned pages with the local recognizer. Returns the pages it could read, and why it stopped early, if it did."""
+    from . import ocr
+
+    found: list[tuple[int, str]] = []
+    note = None
+    started = time.monotonic()
+    # From here the time and processor allowances are the scanned-page ones, counted from now.
+    GUARD["wall_deadline"] = started + limits.get("ocr_seconds", 60)
+    if GUARD["cpu_limit"] is not None:
+        GUARD["cpu_limit"] = time.process_time() + limits.get("ocr_cpu_seconds", 60)
+    try:
+        recognizer = ocr.Recognizer(data)
+    except ocr.OcrUnavailable as problem:
+        return [], str(problem)
+    except Exception:
+        return [], "Text recognition could not start."
+    todo = scanned[:wanted]
+    if len(scanned) > wanted:
+        note = f"Only the first {wanted} of {len(scanned)} scanned pages were read by text recognition."
+    for number in todo:
+        if time.monotonic() - started > limits.get("ocr_seconds", 60) * 0.9:
+            note = "Text recognition ran out of time before it reached every scanned page."
+            break
+        try:
+            text, score = recognizer.read_page(number - 1, limits.get("ocr_dpi", 150))
+        except MemoryError:
+            note = "Text recognition ran out of memory on a scanned page."
+            break
+        except Exception:
+            continue
+        room = limits["max_chars"] - chars - sum(len(t) for _, t in found)
+        usable = sum(c.isalnum() for c in text) >= MIN_TEXT_CHARS and score >= ocr.MIN_PAGE_SCORE
+        if usable and room > 0:
+            found.append((number, text[:room]))
+    return found, note
+
+
+def _finish(summary: dict, reader, pages: list[tuple[int, str]], ocr_numbers: list[int], scanned_count: int, today: date) -> dict:
+    """Everything that is worked out from the text: proposals, results, the patient, and the status."""
+    from . import ocr
+    from .lab_rows import has_results_table, parse_lab_rows
+    from .rules import find_patient, propose_all
+
+    summary.update(pages_with_text=len(pages) - len(ocr_numbers), ocr_pages=ocr_numbers)
     if not pages:
-        summary["status"] = "image_only" if images else ("failed" if failed == to_read else "no_text")
+        summary["status"] = "image_only" if scanned_count else ("failed" if summary["pages_failed"] == summary["pages_read"] else "no_text")
         return summary
-    summary["status"] = "partial" if truncated or failed or len(pages) < to_read else "extracted"
-    normalized = " ".join(" ".join(text for _, text in pages).lower().split())
+    skipped = scanned_count - len(ocr_numbers)
+    summary["status"] = "partial" if summary["truncated"] or summary["pages_failed"] or skipped or len(pages) < summary["pages_read"] else "extracted"
+    # Only the text layer counts toward recognizing a file saved twice: a scan is read slightly differently every time.
+    layer = [text for number, text in pages if number not in ocr_numbers]
+    normalized = " ".join(" ".join(layer).lower().split())
     if len(normalized) >= 100:
         summary["text_sha256"] = hashlib.sha256(normalized.encode("utf-8", "ignore")).hexdigest()
     try:
         embedded = reader.metadata.title if reader.metadata else None
     except Exception:
         embedded = None
-    summary["proposals"] = [p.as_dict() for p in propose_all(pages, embedded if isinstance(embedded, str) else None, today)]
-    summary["patient"] = find_patient(pages, today)
+    proposals = [p.as_dict() for p in propose_all(pages, embedded if isinstance(embedded, str) else None, today)]
     rows = parse_lab_rows(pages, today)
     if not rows or has_results_table(pages):
         # Tables often come out as separate lines in the default mode. Layout mode keeps columns together.
         try:
-            laid_out = [(number, reader.pages[number - 1].extract_text(extraction_mode="layout") or "") for number, _ in pages]
+            texts = dict(pages)
+            laid_out = [(number, texts[number] if number in ocr_numbers else reader.pages[number - 1].extract_text(extraction_mode="layout") or "") for number, _ in pages]
             other = parse_lab_rows(laid_out, today)
             if len([r for r in other if r.value]) > len([r for r in rows if r.value]):
                 rows = other
         except Exception:
             pass
-    summary["lab_rows"] = [r.as_dict() for r in rows]
+    lab_rows = [r.as_dict() for r in rows]
+    for p in proposals:
+        if p["page"] in ocr_numbers:
+            p.update(confidence="low", reason=f"{ocr.OCR_REASON} {p['reason']}".strip())
+    for r in lab_rows:
+        if r["page"] in ocr_numbers:
+            r.update(confidence="low", issues=[ocr.OCR_ISSUE, *r["issues"]])
+    summary.update(proposals=proposals, lab_rows=lab_rows, patient=find_patient(pages, today))
     return summary
 
 
@@ -160,6 +274,12 @@ def main() -> None:
     import pypdf  # noqa: F401  Loaded before limits apply, so its own size does not count against them.
     from . import lab_rows, rules  # noqa: F401  Likewise, and they cannot be imported once file limits apply.
 
+    if limits.get("ocr_pages", 0) > 0:
+        # Before numpy loads: the reader may not start threads once its limits apply, so recognition runs on one.
+        from . import ocr
+
+        ocr.limit_threads()
+        import ssl  # noqa: F401  Libraries the recognizer loads subclass its socket, which is replaced below. Never used.
     apply_limits(limits)
     forbid_network()
     sys.setrecursionlimit(limits.get("recursion", 2000))
