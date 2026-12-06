@@ -1,5 +1,6 @@
 #!/bin/sh
-# Prepares the host once. Run with sudo. Safe to run again. Changes only what is listed here.
+# Superseded by deploy/install-production.sh, which does this and everything else. Kept only for the throwaway test
+# machines that deploy/test/verify-vm.sh sets up. Run with sudo. Safe to run again.
 #   sudo deploy/setup-host.sh [ROOT] [BACKUP_PARENT]
 set -eu
 ROOT="${1:-/srv/this-is-you}"
@@ -14,13 +15,13 @@ add_account() {
 }
 add_account this-is-you 10001
 add_account this-is-you-reader 10002
-add_account this-is-you-proxy 10003
+getent group 10004 >/dev/null || groupadd --system --gid 10004 this-is-you-shared
 
-install -d -m 0755 -o root -g root "$ROOT"
+install -d -m 0711 -o root -g root "$ROOT"
 install -d -m 0700 -o 10001 -g 10001 "$ROOT/data"
-install -d -m 0700 -o 10003 -g 10003 "$ROOT/tailscale"
+install -d -m 0700 -o 10001 -g 10001 "$ROOT/run"
 install -d -m 0700 -o root -g root "$ROOT/secrets"
-install -d -m 0755 -o root -g root "$PARENT"
+install -d -m 0711 -o root -g root "$PARENT"
 
 if mountpoint -q "$DRIVE"; then
   touch "$DRIVE/.this-is-you-backups"

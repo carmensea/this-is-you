@@ -1,11 +1,16 @@
 # Production deployment. docs/deployment.md explains every choice and how to run it.
 #
-#   tailnet --HTTPS--> [proxy: tailscale serve] --127.0.0.1--> [app]  --socket + one open file--> [reader]
-#                        no published ports                     owns /data and backups            no network, no archive
+#   tailnet --HTTPS--> [host tailscaled: tailscale serve] --unix socket--> [app]  --socket + one open file--> [reader]
+#                       the host's own tailscale, port 8450               no network at all                    no network, no archive
 #
-# proxy and app share one network namespace, held by the net service, and the app listens only on its loopback. No port
-# is published to the LAN or the host. Tailscale Funnel, which would publish to the internet, is off in
-# deploy/tailscale-serve.json.
+# Neither container has a network. Both use network_mode: none, which the kernel enforces: they have a loopback and
+# nothing else. The app listens only on a unix socket in a host folder that only root and the app can enter, and the
+# host's tailscaled publishes that socket to the tailnet. No Tailscale key or state is held in any container, no port is
+# published, and nothing here can call out. Tailscale Funnel, which would publish to the internet, is never enabled:
+# deploy/install-production.sh checks that.
+#
+# Run it through deploy/install-production.sh, which passes --env-file and a project name (this-is-you, or
+# this-is-you-staging for the staging copy).
 name: this-is-you
 
 x-hardening: &hardening
@@ -19,71 +24,42 @@ x-hardening: &hardening
     options: { max-size: "10m", max-file: "3" }
 
 services:
-  # Does nothing but hold the network the other two share. If the proxy held it, a crash of the proxy would strand the
-  # app in a dead network while it still looked healthy. A real test found exactly that: see docs/reports/.
-  net:
-    <<: *hardening
-    image: this-is-you:${TIY_VERSION:-local}
-    pull_policy: never
-    command: ["sleep", "infinity"]
-    user: "65534:65534"
-    mem_limit: 16m
-    pids_limit: 4
-    stop_grace_period: 1s
-
-  proxy:
-    <<: *hardening
-    image: tailscale/tailscale@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c
-    network_mode: service:net
-    user: "10003:10003"
-    environment:
-      TS_HOSTNAME: ${TIY_TAILNET_NAME:?Set TIY_TAILNET_NAME in .env}
-      TS_AUTHKEY: file:/run/secrets/ts_authkey
-      TS_STATE_DIR: /var/lib/tailscale
-      TS_USERSPACE: "true" # Needs no kernel device and no added capabilities.
-      TS_SERVE_CONFIG: /config/serve.json
-      TS_SOCKET: /tmp/tailscaled.sock
-      TS_AUTH_ONCE: "true"
-    volumes:
-      - ${TIY_TAILSCALE_DIR:?Set TIY_TAILSCALE_DIR in .env}:/var/lib/tailscale
-      - ./deploy/tailscale-serve.json:/config/serve.json:ro
-    tmpfs: ["/tmp:size=16m,mode=1777,noexec,nosuid,nodev"]
-    secrets: [ts_authkey]
-    depends_on:
-      net: { condition: service_started }
-    stop_grace_period: 20s
-
   app:
     <<: *hardening
     build: { context: ., pull: false }
     image: this-is-you:${TIY_VERSION:-local}
     command: ["python", "-m", "this_is_you"]
-    network_mode: service:net # Reachable only through the proxy. Nothing else shares this loopback.
+    network_mode: none # Enforced by the kernel. It is reached only through the socket below, never over a network.
     user: "10001:10001"
     group_add: ["10004"] # Shared with the reader, for its socket and nothing else.
     environment:
       THIS_IS_YOU_DATA_DIR: /data
       THIS_IS_YOU_BACKUP_DIR: /mnt/backups/backup-drive
-      THIS_IS_YOU_PUBLIC_ORIGIN: ${TIY_PUBLIC_ORIGIN:?Set TIY_PUBLIC_ORIGIN in .env}
+      THIS_IS_YOU_PUBLIC_ORIGIN: ${TIY_PUBLIC_ORIGIN:?Set TIY_PUBLIC_ORIGIN in the env file}
+      # Tailscale serve adds Tailscale-User-Login to each request. The app refuses every login not listed here.
+      THIS_IS_YOU_ALLOWED_LOGINS: ${TIY_ALLOWED_LOGINS:?Set TIY_ALLOWED_LOGINS in the env file}
       THIS_IS_YOU_WEB_DIR: /app/web
       THIS_IS_YOU_READER_SOCKET: /run/reader/reader.sock
-      THIS_IS_YOU_HOST: 127.0.0.1
-      THIS_IS_YOU_PORT: "8000"
+      THIS_IS_YOU_SOCKET: /run/app/app.sock
+      # THIS_IS_YOU_CONNECTORS is left unset on purpose: connectors are off by default, and there is no network to use them.
     volumes:
-      - ${TIY_DATA_DIR:?Set TIY_DATA_DIR in .env}:/data
+      - ${TIY_DATA_DIR:?Set TIY_DATA_DIR in the env file}:/data
+      # The folder holding the app's socket. On the host it is owned by 10001, mode 0700, so only root (tailscaled) and
+      # the app can use the socket. Nothing else, including the development account, can even connect.
+      - ${TIY_RUN_DIR:?Set TIY_RUN_DIR in the env file}:/run/app
       # The folder holding the drive's mount point, not the drive. Binding the drive itself would keep it visible here
       # after it is unplugged, and backups would seem to work. See docs/reports/. This way it comes and goes with the host.
       - type: bind
-        source: ${TIY_BACKUP_PARENT:?Set TIY_BACKUP_PARENT in .env}
+        source: ${TIY_BACKUP_PARENT:?Set TIY_BACKUP_PARENT in the env file}
         target: /mnt/backups
         bind: { propagation: rslave }
       - reader-socket:/run/reader:ro
     tmpfs: ["/tmp:size=64m,mode=1777,noexec,nosuid,nodev"]
     depends_on:
-      net: { condition: service_started }
       reader: { condition: service_healthy }
     healthcheck:
-      test: ["CMD", "python", "-I", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/api/status', timeout=4)"]
+      # Asks the app over its unix socket. There is no network port to ask.
+      test: ["CMD", "python", "-I", "-m", "this_is_you", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -111,8 +87,11 @@ services:
       retries: 3
       start_period: 10s
     stop_grace_period: 5s
-    mem_limit: 1536m
-    pids_limit: 32
+    # Raised for local OCR, which is the most demanding thing this container does: scanned pages are rendered and
+    # recognised here, with no network and no archive. Memory and process limits stay bounded so one bad file cannot
+    # take the machine. Everything else about it is as hardened as before.
+    mem_limit: 2g
+    pids_limit: 64
     cpus: 2
 
 volumes:
@@ -121,7 +100,3 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: "size=1m,uid=10002,gid=10004,mode=2770,noexec,nosuid,nodev"
-
-secrets:
-  ts_authkey:
-    file: ${TIY_AUTHKEY_FILE:?Set TIY_AUTHKEY_FILE in .env}
