@@ -565,6 +565,18 @@ tiy_legacy_nft_live_matches() {
   return 1
 }
 
+# tiy_nft_live_state RC ERRFILE LIVEFILE UID PORT IP4 IP6: classifies one `nft list table inet tiy` attempt (RC = its exit code,
+# ERRFILE = its stderr, LIVEFILE = its stdout). Prints exactly one word: "match" (listed, and exactly the rendered rules), "differs"
+# (listed, something else is in it), "absent" (failed with nft's specific "No such file or directory" error for the table, nothing
+# else) or "error" (any other failure, including an empty listing). Only "match" ever allows a delete; "error" is never "absent".
+tiy_nft_live_state() {
+  local rc="$1" err="$2" live="$3"; shift 3
+  if [ "$rc" = 0 ]; then
+    if [ ! -s "$live" ]; then echo error; elif tiy_legacy_nft_live_matches "$live" "$@"; then echo match; else echo differs; fi
+  elif [ "$rc" != 0 ] && [ ! -s "$live" ] && grep -q 'No such file or directory' "$err" 2>/dev/null && ! grep -qiv 'No such file or directory\|^list table inet tiy\|^[ ^]*$\|^Error:' "$err" 2>/dev/null; then echo absent
+  else echo error; fi
+}
+
 # Succeeds when two saved serve configs are identical as JSON.
 tiy_serve_equal() {
   python3 -I -c '

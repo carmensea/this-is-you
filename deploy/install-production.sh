@@ -207,12 +207,15 @@ if [ -f "$legacy_rec" ] && tiy_record_is_legacy "$legacy_rec"; then
   legacy_pending=1; legacy_port="$(tiy_record_get "$legacy_rec" port)"; legacy_uid="$(tiy_record_get "$legacy_rec" uid)"
 elif [ "$retire_legacy" = 1 ]; then say "NOTE --retire-legacy-host-mapping given but $legacy_rec is not an old-design record: nothing to retire."; fi
 # The live table is compared too, not only the saved file: deleting a table that holds a rule added by hand would remove that rule.
-# Succeeds when the live table is absent (nothing to delete) or is exactly what the old installer rendered.
-legacy_live_nft_ok() {
-  [ "$dry" = 1 ] && return 0
-  nft list table inet tiy >"$tmpd/nft-live.txt" 2>/dev/null || return 0   # no such table
-  tiy_legacy_nft_live_matches "$tmpd/nft-live.txt" "$legacy_uid" "$legacy_port" "$main_ip4" "$main_ip6"
+# Prints match / differs / absent / error for the live table (see tiy_nft_live_state). A failed listing is never "absent".
+legacy_live_nft_state() {
+  local rc=0
+  [ "$dry" = 1 ] && { echo match; return 0; }
+  nft list table inet tiy >"$tmpd/nft-live.txt" 2>"$tmpd/nft-live.err" || rc=$?
+  tiy_nft_live_state "$rc" "$tmpd/nft-live.err" "$tmpd/nft-live.txt" "$legacy_uid" "$legacy_port" "$main_ip4" "$main_ip6"
 }
+# Preflight: succeeds when the live table is exactly the old rules or provably absent; refuses on anything else.
+legacy_live_nft_ok() { case "$(legacy_live_nft_state)" in match|absent) return 0;; *) return 1;; esac; }
 legacy_manual() {
   cat >&2 <<MAN
 Nothing was retired. The old install does not match exactly what this script would remove, so do it by hand if you want it gone:
@@ -253,6 +256,7 @@ rollback_node() { # puts the unit back to the state it had before this run (acti
   ts_started=0
   say "ROLLBACK: restoring $TS_UNIT.service to how it was before this run (was active: $was_active, was enabled: $was_enabled; its state under $TS_DIR is kept; if the node already joined, you can also delete the device '$TS_HOST' in the Tailscale admin console)"
   if [ "$was_active" = 0 ]; then systemctl stop "$TS_UNIT.service" >/dev/null 2>&1 || say "WARNING: could not stop $TS_UNIT.service. Run: sudo systemctl stop $TS_UNIT.service"; fi
+  if [ "$was_active" = 1 ]; then systemctl start "$TS_UNIT.service" >/dev/null 2>&1 || say "WARNING: $TS_UNIT.service was running before this run and could not be started again. Run: sudo systemctl start $TS_UNIT.service (journalctl -u $TS_UNIT)"; fi
   if [ "$was_enabled" = 0 ]; then systemctl disable "$TS_UNIT.service" >/dev/null 2>&1 || say "WARNING: could not disable $TS_UNIT.service. Run: sudo systemctl disable $TS_UNIT.service"; fi
 }
 manual_off() { say "To remove the mapping yourself: tailscale --socket=$TS_SOCK serve status, then tailscale --socket=$TS_SOCK serve --https=443 off (this node only; never touch the host's main node)."; }
@@ -600,14 +604,28 @@ if [ "$legacy_pending" = 1 ]; then
          && [ "$(tiy_serve_without_port "$main_before" "$legacy_port")" = "$(tiy_serve_without_port "$tmpd/main-final.json" 0)" ] \
          && [ "$(tiy_port_state "$tmpd/main-final.json" "$legacy_port" "$SOCKET")" = free ]; then
         say "removed host:$legacy_port; the host node's other serve config is unchanged"
-        # Check the live table again right before the unit's ExecStop (which deletes it) and the explicit delete.
-        if legacy_live_nft_ok; then
+        # The table is deleted only on a POSITIVE verification (listed and exactly the rendered rules), re-done right before each delete.
+        # The unit's own ExecStop (nft delete table inet tiy) is switched off by a drop-in first, so stopping the unit cannot delete anything unverified.
+        nft_dropin="$TIY_SYSTEMD_DIR/$NFT_UNIT.d"
+        nft_ok=0
+        if [ "$(legacy_live_nft_state)" = match ] || [ "$(legacy_live_nft_state)" = absent ]; then
+          mkdir -p "$nft_dropin" && printf '[Service]\nExecStop=\n' >"$nft_dropin/10-no-stop-delete.conf" && systemctl daemon-reload && nft_ok=1
+          if [ "$nft_ok" = 1 ]; then
+            case "$(legacy_live_nft_state)" in
+              match) nft delete table inet tiy || { say "WARNING: could not delete table inet tiy; do it by hand: nft delete table inet tiy"; nft_ok=0; } ;;
+              absent) : ;;
+              *) nft_ok=0 ;;
+            esac
+          fi
+        fi
+        if [ "$nft_ok" = 1 ]; then
           systemctl disable --now "$NFT_UNIT" >/dev/null 2>&1 || true
-          if nft list table inet tiy >/dev/null 2>&1; then nft delete table inet tiy || say "WARNING: could not delete table inet tiy; do it by hand: nft delete table inet tiy"; fi
+          rm -rf "${nft_dropin:?}"
           rm -f "${NFT_FILE:?}" "${TIY_SYSTEMD_DIR:?}/${NFT_UNIT:?}"; systemctl daemon-reload
           install_record
           say "retired the old mapping, the firewall table and unit, and replaced the old record"
         else
+          rm -rf "${nft_dropin:?}"; systemctl daemon-reload || true
           echo "REFUSED: the live firewall table inet tiy changed and no longer matches what the old installer rendered. It, the unit and the file were left as they are." >&2; legacy_manual
           install_record; exit_code=1
         fi

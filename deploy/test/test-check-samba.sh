@@ -27,6 +27,7 @@ conf parent0711 "$safe"; printf 'alice %s\nalice %s\n' "$T/archive" "$T/backups"
 # a Samba user that CAN read the data directory -> FAIL
 conf readdata "$safe"; printf 'alice %s\n' "$T/archive/data" > "$T/fx-readdata/readable.txt"
 conf subst "[pub]\n\tpath = $T/%%u\n\tguest ok = No\n\tread only = Yes\n"
+conf nopaths "[pub]\n\tguest ok = No\n\tread only = Yes\n"
 conf docker "[pub]\n\tpath = $T/pub\n\tread only = No\n"; echo alice > "$T/fx-docker/docker-group.txt"
 
 run() {  # name expect(pass|fail) [grep-pattern]
@@ -50,6 +51,9 @@ run readable fail "Samba user alice can read"
 run parent0711 pass "^PASS.*protected children"
 run readdata fail "Samba user alice can read, write or enter archive-data"
 run subst fail "Samba substitution"
+run nopaths pass "^PASS.*no Samba share paths"
+run nopaths pass "RESULT"
+run nopaths pass "^PASS.*protected children"
 run docker fail "docker-group member alice"
 
 # Unprivileged, no Samba or no access: must exit 0 without PASS claims about unchecked things

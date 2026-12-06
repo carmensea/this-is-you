@@ -44,8 +44,18 @@ Adding the allow rule does not close anything. Any existing rule can already mat
 
 1. Go through EVERY entry in `"acls"` AND in `"grants"`. For each, look at the destination and ask: could it match the new node's tailnet IP or tag? Count all of these as matches: `*`, `*:*`, `autogroup:*` (`member`, `tagged`, `internet`, ...), `tag:*`, host aliases, CIDRs such as `100.64.0.0/10`, IP ranges, and IP sets.
 2. Do not skip a rule because its `src` is a single device. A grant from one device to `100.64.0.0/10` on TCP 443 still reaches the archive.
-3. Narrow or delete each matching rule so that it no longer matches the archive (the cases below show how). Write down each change.
+3. For each matching rule, follow "Narrowing a broad rule safely" below. Never delete a rule. Write down each change.
 4. After the node has joined, repeat the search with the node's real `100.x` address and tag in mind (the tests are vacuous until then).
+
+## Narrowing a broad rule safely
+
+A broad rule (`*`, `*:*`, `autogroup:*`, a wide CIDR) may be your ONLY permission for something else. Narrowing it removes that too, and the archive tests can still pass. For each broad rule:
+
+1. List what else it may grant you today. Check each of these: (a) an exit node (`autogroup:internet`); (b) approved subnet routes, i.e. other devices on your home network such as a NAS (`192.168.1.20`, `192.168.1.0/24`); (c) other tagged nodes (`tag:...`); (d) other users' devices or shared nodes; (e) SSH rules (an `"ssh"` section or port 22).
+2. For every item you still need, write an explicit replacement rule or destination for it BEFORE you narrow anything (for example `"192.168.1.0/24:*"`, `"autogroup:internet:*"`, `"tag:other:*"`), and add a matching `accept` test in `"tests"` (for example `{"src": "laptop", "accept": ["192.168.1.20:445"]}`).
+3. Never delete the rule. Replace only its destination list with: the original items, minus the broad wildcard, plus `autogroup:member:*` and your explicit replacements from step 2.
+4. Run the tests (step 4). Every `accept` test you added must pass, and the archive `deny` tests must pass.
+5. If you are not sure, copy your policy JSON and ask for it to be merged for you. Do not save a guess.
 
 ## Step 3: the edit
 
@@ -74,14 +84,15 @@ An allow-all policy lets every device reach every device, tagged ones included. 
 
 The second rule is "everything the default gave you, to every user device, but not to tagged nodes". Why existing services keep working: voyager is a normal user-owned node, so it is in `autogroup:member`; the tests in step 4 check all eight ports.
 
-If you have other tagged nodes or subnet routers you use today, add them to that second rule's `dst`, e.g. `"tag:other:*"` or the subnet CIDR `"192.168.1.0/24:*"`. Otherwise you lose access to them.
+Before you save, apply "Narrowing a broad rule safely" above: exit nodes, subnet CIDRs (a NAS), other tags and other users' devices are NOT in `autogroup:member` and each needs its own explicit `dst` entry and `accept` test. If unsure, copy your policy JSON and ask for it to be merged for you.
 
 ### (b) Custom `acls`
 
 Look for any rule whose `dst` is `"*:*"`, `"*"`, `"*:443"`, `"autogroup:tagged:*"`, or a port list that includes 443 with a wildcard host. Those would also reach `tag:archive`.
 
-- Rule has `"dst": ["*:*"]`: change that `dst` to `["autogroup:member:*"]`, plus anything tagged or subnet you use today (see above).
-- Rule with `"dst": ["*:443"]` or similar: replace `*` with `autogroup:member`, same idea.
+- Rule has `"dst": ["*:*"]`: first do "Narrowing a broad rule safely". Then keep the rule and replace only its `dst` with the original items minus `*:*`, plus `autogroup:member:*` and your explicit replacements.
+- Rule with `"dst": ["*:443"]` or similar: same, replacing `*` with `autogroup:member` and the explicit replacements.
+- A rule with `autogroup:internet` (exit node use) is NOT a match for the archive and is not something to remove; keep it, and keep an explicit `autogroup:internet:*` entry if you use an exit node.
 - Rules whose dst are named hosts, users or other tags are fine and need no change.
 
 Then add the new rule to `"acls"`: `{ "action": "accept", "src": ["laptop", "phone"], "proto": "tcp", "dst": ["tag:archive:443"] }`.
@@ -92,7 +103,7 @@ Group/user sources (`src: ["you@example.com"]`) are fine for existing rules. Do 
 
 Default grants policy is usually `{"src":["*"],"dst":["*"],"ip":["*"]}`. Same issue; same cure:
 
-- Change that grant's `"dst": ["*"]` to `"dst": ["autogroup:member"]` (keep `ip` as is), plus any tagged nodes you use today.
+- First do "Narrowing a broad rule safely" (approved subnet routes, exit nodes, tags and other users' devices are not in `autogroup:member`). Then keep the grant and replace only its `"dst": ["*"]` with `autogroup:member` plus your explicit replacements (keep `ip` as is), and add an `accept` test for each.
 - Add the allow rule. Because grants and `acls` can coexist (https://tailscale.com/kb/1324/grants), add this to an `"acls"` section (create it if missing):
   `"acls": [ { "action": "accept", "src": ["laptop", "phone"], "proto": "tcp", "dst": ["tag:archive:443"] } ]`
   Using `acls` for this one rule avoids relying on host aliases inside grants, which the docs read did not confirm.
@@ -110,12 +121,16 @@ Do this BEFORE the archive joins: a node cannot take `tag:archive` until the `ta
 
 ## Roll back
 
-An older policy may be broader than the one you saved (for example allow-all), and restoring it would let every device, including the host's `voyager` node and so the development account, reach the archive while it is published. So stop publication first:
+An older policy may be broader than the one you saved (for example allow-all), and restoring it would let every device, including the host's `voyager` node and so the development account, reach every published archive node. So take ALL of them offline first, and keep them offline:
 
-1. `sudo systemctl stop tiy-tailscaled-this-is-you` (staging: `tiy-tailscaled-this-is-you-staging`). The node is then offline and nothing can reach the archive.
+1. Stop AND disable every archive node unit that exists, production and staging both (a stopped but enabled unit comes back after a reboot):
+   `sudo systemctl disable --now tiy-tailscaled-this-is-you tiy-tailscaled-this-is-you-staging`
+   (if only one exists, name only that one; check with `systemctl list-unit-files 'tiy-tailscaled-*'`). Nothing can then reach the archive.
 2. Admin console, Access controls: use the version history to restore the previous policy, or paste back the backup you made. (The console history feature is not covered by the doc pages I read; the backup paste always works.)
-3. Verify: re-run the deny tests and the checks in "After install" against the policy you want to keep. If the old policy is broader than you accept, narrow it (step 2 and 3) before going on.
-4. `sudo systemctl start tiy-tailscaled-this-is-you`, then repeat the "After install" checks.
+3. Verify the restrictive policy again: re-run the deny tests and the checks in "After install" against the policy you want to keep. If the old policy is broader than you accept, narrow it (see "Narrowing a broad rule safely") before going on. Keep the units stopped until this passes.
+4. Only then: `sudo systemctl enable --now tiy-tailscaled-this-is-you tiy-tailscaled-this-is-you-staging` (the ones that exist), and repeat the "After install" checks.
+
+Just editing the policy, not rolling back to an older one: no need to stop anything; the tests in step 4 protect the save.
 
 ## After install
 

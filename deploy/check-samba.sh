@@ -119,13 +119,14 @@ while read -r t s; do
 done < "$WORK/mounts.raw"
 
 # ---- 3. Share paths -------------------------------------------------------------------------
-declare -A SPATH   # label -> realpath
+declare -A SPATH=()   # label -> realpath
+NSPATH=0
 add_path() {
   [ -n "$2" ] || return 0
   # Samba expands %u, %U, %S, %H, %m, %I, %a, %g, %G, %h, %L, %M, %R, %T, %v... per client, so the real directory can differ per
   # connection. The literal path cannot be proven disjoint from the archive, so this is a FAIL until the owner removes the substitution.
   case "$2" in *%*) fail "$1 path '$2' contains a Samba substitution (%...): it can expand to a different directory per client, so it cannot be proven disjoint from the archive. Use a fixed path."; return 0 ;; esac
-  SPATH["$1"]="$(rp "$2")"
+  SPATH["$1"]="$(rp "$2")"; NSPATH=$((NSPATH + 1))
 }
 for s in $SHARES; do
   p="$(val "$s" path)"
@@ -155,16 +156,16 @@ fi
 [ -n "$(val printers path)" ] && add_path "[printers spool]" "$(val printers path)"
 
 # ---- 4. Path overlap checks -----------------------------------------------------------------
-for label in "${!SPATH[@]}"; do
+for label in ${SPATH[@]+"${!SPATH[@]}"}; do
   sp="${SPATH[$label]}"; bad=0
-  for i in "${!PROT_PATHS[@]}"; do
+  for i in ${PROT_PATHS[@]+"${!PROT_PATHS[@]}"}; do
     if overlap "$sp" "${PROT_PATHS[$i]}"; then
       fail "$label path $sp equals, contains or is inside ${PROT_NAMES[$i]} ${PROT_PATHS[$i]}"; bad=1
     fi
   done
   while IFS=$'\t' read -r mt ms; do
     [ -z "$mt" ] && continue
-    for i in "${!PROT_PATHS[@]}"; do
+    for i in ${PROT_PATHS[@]+"${!PROT_PATHS[@]}"}; do
       pp="${PROT_PATHS[$i]}"
       # filesystem/subdir mounted inside the share that really is a protected directory
       if overlap "$mt" "$sp" && overlap "$ms" "$pp"; then
@@ -178,7 +179,7 @@ for label in "${!SPATH[@]}"; do
   done < "$MOUNTS"
   [ "$bad" -eq 0 ] && pass "$label path $sp is disjoint from the archive, staging, backup and Tailscale state paths (mounts followed)"
 done
-[ "${#SPATH[@]}" -eq 0 ] && [ "$FAILS" -eq 0 ] && pass "no Samba share paths configured"
+[ "$NSPATH" -eq 0 ] && [ "$FAILS" -eq 0 ] && pass "no Samba share paths configured"
 # a protected dir that is itself a mount target of something else is visible above; also note fs types
 if [ -z "$FIX" ] && ! command -v findmnt >/dev/null 2>&1; then :; fi
 
@@ -226,7 +227,7 @@ else
     note "Samba users (names only): $(printf '%s' "$users" | tr '\n' ' ')"
     ok=1
     for u in $users; do
-      for i in "${!PROBE_PATHS[@]}"; do
+      for i in ${PROBE_PATHS[@]+"${!PROBE_PATHS[@]}"}; do
         d="${PROBE_PATHS[$i]}"
         [ -e "$d" ] || [ -n "$FIX" ] || continue
         rd=0

@@ -170,6 +170,18 @@ t "nft live: an extra hand-added rule refused" 1 tiy_legacy_nft_live_matches "$t
 t "nft live: another port refused" 1 tiy_legacy_nft_live_matches "$tmp/nft/live-port.txt" 1001 8451 100.64.0.10 fd7a:115c:a1e0::a
 t "nft live: empty listing refused" 1 tiy_legacy_nft_live_matches "$tmp/nft/live-empty.txt" 1001 8451 100.64.0.10 fd7a:115c:a1e0::a
 eq "nft canon: rendered file equals the live form" "$(tiy_nft_canon <"$tmp/nft/file.nft")" "$(tiy_nft_canon <"$tmp/nft/live-ok.txt")"
+printf 'Error: No such file or directory\nlist table inet tiy\n           ^^^^^^^^^^^^^^^\n' >"$tmp/nft/err-absent.txt"
+printf 'Error: Operation not permitted\nlist table inet tiy\n' >"$tmp/nft/err-perm.txt"
+printf 'Error: No such file or directory\nlist table inet tiy\n' >"$tmp/nft/err-mixed.txt"; echo "netlink: busy" >>"$tmp/nft/err-mixed.txt"
+: >"$tmp/nft/err-none.txt"
+st() { tiy_nft_live_state "$1" "$2" "$3" 1001 8451 100.64.0.10 fd7a:115c:a1e0::a; }
+eq "nft state: exact match" "$(st 0 "$tmp/nft/err-none.txt" "$tmp/nft/live-ok.txt")" match
+eq "nft state: extra admin rule differs" "$(st 0 "$tmp/nft/err-none.txt" "$tmp/nft/live-extra.txt")" differs
+eq "nft state: list failure (permission) is error" "$(st 1 "$tmp/nft/err-perm.txt" "$tmp/nft/live-empty.txt")" error
+eq "nft state: list failure with no message is error" "$(st 1 "$tmp/nft/err-none.txt" "$tmp/nft/live-empty.txt")" error
+eq "nft state: table does not exist is absent" "$(st 1 "$tmp/nft/err-absent.txt" "$tmp/nft/live-empty.txt")" absent
+eq "nft state: not-found plus other error is error" "$(st 1 "$tmp/nft/err-mixed.txt" "$tmp/nft/live-empty.txt")" error
+eq "nft state: success with empty listing is error" "$(st 0 "$tmp/nft/err-none.txt" "$tmp/nft/live-empty.txt")" error
 
 # --- timer decision and the verdict words (backups pending, ACL-dependent checks)
 eq "timer: production with drive enables" "$(tiy_timer_decision production 1)" enable

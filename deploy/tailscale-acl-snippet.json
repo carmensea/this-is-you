@@ -30,7 +30,10 @@
     //  1. Search EVERY rule in "acls" AND every entry in "grants" whose destination could match the archive's
     //     100.x address or tag:archive: "*", "*:*", autogroup:* (member, tagged, internet...), tag:*, CIDRs such as
     //     100.64.0.0/10, IP ranges, host aliases and IP sets. This includes rules from a specific third device.
-    //  2. Narrow or delete each one, e.g. "dst": ["autogroup:member:*"] instead of "*:*".
+    //  2. Never delete a rule. First check what ELSE it grants (exit node autogroup:internet, subnet routes such as a NAS, tagged nodes,
+    //     other users' devices, SSH) and add an explicit replacement dst plus an accept test for each you still need; then replace only
+    //     the rule's dst with the original items minus the wildcard, plus "autogroup:member:*" and those replacements.
+    //     Not sure? Copy your policy JSON and ask for it to be merged for you. (docs/tailscale-acl.md, "Narrowing a broad rule safely")
     //  3. Add a deny test below for EVERY other device you own (the full Machines list), not just other-dev/voyager.
   ],
 
