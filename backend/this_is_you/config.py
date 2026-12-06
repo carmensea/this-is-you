@@ -41,6 +41,10 @@ class Settings:
     # Provider connections are paused: off unless THIS_IS_YOU_CONNECTORS is exactly "on". While off, no connector
     # code runs, the connections routes do not exist, and nothing leaves this computer.
     connectors_enabled: bool = False
+    # When set, listen only on this unix socket (no TCP). The socket's permissions are then the access control.
+    socket: Path | None = None
+    # Lowercase tailnet logins allowed in. Empty means no identity check. Only meaningful in production socket mode.
+    allowed_logins: frozenset[str] = frozenset()
 
     @property
     def production(self) -> bool:
@@ -52,7 +56,8 @@ class Settings:
 
     @property
     def public_host(self) -> str | None:
-        return self.public_origin.removeprefix("https://") if self.public_origin else None
+        # Without the default port, which a browser never writes in the Host header.
+        return self.public_origin.removeprefix("https://").removesuffix(":443") if self.public_origin else None
 
     @property
     def backup_key_path(self) -> Path:
@@ -133,6 +138,10 @@ def validate(settings: Settings) -> Settings:
         raise UnsafeConfiguration("Refusing to keep backups inside the archive folder. Choose a folder outside it.")
     if settings.public_origin is not None and not re.fullmatch(r"https://[a-z0-9.-]+(:\d{1,5})?", settings.public_origin):
         raise UnsafeConfiguration("THIS_IS_YOU_PUBLIC_ORIGIN must be one lowercase https address with no path, like https://archive.example.ts.net.")
+    if settings.socket is not None and not settings.socket.is_absolute():
+        raise UnsafeConfiguration("THIS_IS_YOU_SOCKET must be an absolute path.")
+    if settings.allowed_logins and not (settings.production and settings.socket is not None):
+        raise UnsafeConfiguration("THIS_IS_YOU_ALLOWED_LOGINS needs THIS_IS_YOU_SOCKET and THIS_IS_YOU_PUBLIC_ORIGIN. Its identity headers can be trusted only behind the socket.")
     if settings.web_dir is not None and not (settings.web_dir / "index.html").is_file():
         raise UnsafeConfiguration("THIS_IS_YOU_WEB_DIR does not hold a built app.")
     if settings.max_upload_bytes <= 0:
@@ -157,5 +166,7 @@ def load_settings(env: Mapping[str, str] = os.environ) -> Settings:
             epic_production_client_id=env.get("THIS_IS_YOU_EPIC_PRODUCTION_CLIENT_ID") or None,
             connector_redirect_uri=env.get("THIS_IS_YOU_CONNECTOR_REDIRECT_URI") or None,
             connectors_enabled=env.get("THIS_IS_YOU_CONNECTORS") == "on",
+            socket=Path(env["THIS_IS_YOU_SOCKET"]) if env.get("THIS_IS_YOU_SOCKET") else None,
+            allowed_logins=frozenset(x.strip().lower() for x in env.get("THIS_IS_YOU_ALLOWED_LOGINS", "").split(",") if x.strip()),
         )
     )

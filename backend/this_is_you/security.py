@@ -17,6 +17,7 @@ from . import auth
 from .config import Settings
 
 CLIENT_HEADER = b"x-this-is-you-client"
+TAILSCALE_LOGIN_HEADER = b"tailscale-user-login"
 ALLOWED_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 PUBLIC = {("GET", "/api/status"), ("POST", "/api/auth/login")}
@@ -51,15 +52,17 @@ def _hostname(host_header: str) -> str:
 
 
 def _refusal(scope: Scope, headers: dict[bytes, bytes], settings: Settings) -> str | None:
-    # In production the proxy shares this service's network and nothing else does, so the proxy is the only loopback client.
+    # On a unix socket the client has no IP address, and the socket's file permissions decide who can connect at all.
+    # Only an app started in socket mode accepts that. Over TCP, in production the proxy shares this service's network
+    # and nothing else does, so the proxy is the only loopback client.
     client = scope.get("client")
-    if client is None or not _is_loopback(client[0]):
+    if settings.socket is None and (client is None or not _is_loopback(client[0])):
         return "This service only accepts connections from this computer."
     # A Host check defeats DNS rebinding, where a website points its own name at 127.0.0.1.
     host = headers.get(b"host", b"").decode("latin-1")
+    health_check = scope["method"] == "GET" and scope["path"] == "/api/status" and _hostname(host) in ALLOWED_HOSTS
     if settings.production:
-        # One exact address. The container's health check is the only thing that reaches status by another name.
-        health_check = scope["method"] == "GET" and scope["path"] == "/api/status" and _hostname(host) in ALLOWED_HOSTS
+        # One exact address, with its port unless that is 443. The container's health check is the only thing that reaches status by another name.
         if host.lower().removesuffix(":443") != settings.public_host and not health_check:
             return "Unrecognized host."
     elif _hostname(host) not in ALLOWED_HOSTS:
@@ -75,6 +78,11 @@ def _refusal(scope: Scope, headers: dict[bytes, bytes], settings: Settings) -> s
     # A custom header cannot be sent cross-site without a CORS approval this service never gives.
     if scope["method"] not in SAFE_METHODS and CLIENT_HEADER not in headers:
         return "Requests must come from the This Is You app."
+    # Tailscale serve states who is calling in these headers. They can be trusted only because the socket is reachable
+    # solely by the tailscaled daemon, through filesystem permissions, and tailscaled overwrites any copy a client sends.
+    if settings.allowed_logins and settings.production and settings.socket is not None and not health_check:
+        if headers.get(TAILSCALE_LOGIN_HEADER, b"").decode("latin-1").strip().lower() not in settings.allowed_logins:
+            return "This account is not allowed."
     return None
 
 
