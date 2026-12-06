@@ -40,7 +40,7 @@ export const EXTRACTION_LABEL: Record<DocumentReview['extraction'], string> = {
   running: 'Being read',
   extracted: 'Text read',
   partial: 'Partly read',
-  image_only: 'Image only, not read',
+  image_only: 'Scan, could not be recognized',
   encrypted: 'Password protected, not read',
   no_text: 'No readable text',
   failed: 'Could not be read',

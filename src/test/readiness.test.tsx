@@ -193,7 +193,9 @@ describe('signing in', () => {
     vi.stubGlobal('fetch', vi.fn(async () => answer(200, { max_upload_bytes: 10, passphrase_set: false })));
     await expect(connectLocalArchive()).rejects.toMatchObject({ kind: 'setup_required' });
     const { container } = render(<ArchiveUnavailable kind="setup_required" onRetry={() => {}} />);
-    expect(container.textContent).toContain('npm run backend -- set-passphrase');
+    expect(container.textContent).toContain('docker compose exec app python -m this_is_you set-passphrase');
+    expect(container.textContent).toContain('In a development checkout: npm run backend -- set-passphrase');
+    expect(container.textContent).toContain('docs/deployment.md');
     expect(container.querySelector('input')).toBeNull();
   });
   it('pauses an import when signed out and carries on afterwards, with nothing failed', async () => {
@@ -359,9 +361,9 @@ describe('the import report', () => {
   it('separates storing, reading and verifying on each line', async () => {
     const { store, container } = mount(backendWith({ state: 'stored', extraction: 'image_only' }));
     await act(async () => { await store.imports.receive([file('Records/scan.pdf')]); });
-    expect(container.textContent).toContain('Stored, scanned, not read');
+    expect(container.textContent).toContain('Stored, scan not read');
     expect(container.textContent).toContain('Stored unchanged.');
-    expect(container.textContent).toContain('text recognition on this computer could not read them');
+    expect(container.textContent).toContain('text recognition (OCR) on this computer could not read them');
     expect(container.textContent).toContain('None verified yet.');
   });
   it('filters by what happened', async () => {

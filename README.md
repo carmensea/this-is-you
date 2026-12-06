@@ -128,7 +128,7 @@ A flag never refuses, removes or verifies anything. Only English labels are reco
 
 ## Backups
 
-**Back up now** on the Import screen writes an encrypted backup and tests it. It stays off until you choose a backup passphrase. From the command line, with the service running or not:
+**Back up now** on the Import screen writes an encrypted backup and tests it. It stays off until you choose a backup passphrase. From the command line, with the service running or not: These are the development-checkout forms. In the Docker install, replace `npm run backend --` with `docker compose exec app python -m this_is_you` (run in the folder that holds compose.yaml, with sudo if your account needs it; `docs/deployment.md` has the full command).
 
 ```sh
 npm run backend -- backup-key set           # Once: choose the passphrase backups are encrypted for. It is not stored.
@@ -256,14 +256,14 @@ A page with no text layer is drawn and read by RapidOCR, a small recognition mod
 - **OCR is a guess, and is treated as one.** Everything read this way is low confidence, is marked "Read by OCR" in the review screen, and carries a note to check every character against the original. It never joins an approve-as-a-group, so each result is checked one at a time. A misread digit in a laboratory value is the realistic failure, and nothing in the app can catch it. Only you can, by comparing with the original.
 - **Accuracy** is good on clean, printed, upright pages scanned at 150 dpi or more, and falls on photographs, skewed or shadowed pages, small print, handwriting, stamps over text, and tables whose columns sit far apart. Only English reports are expected to work. A scan of a table can come out as separate lines, so results from it may be missing.
 - **Limits, per document:** the first 10 scanned pages (further ones are left unread and the file is marked partial), drawn at 150 dpi and never above 200 dpi or 2400 pixels on a side, 60 seconds of clock time and 60 of processor time for the scanned pages, about 1 GiB of memory. A page that goes past a limit stops OCR. Text found on other pages is kept. The settings are in `Limits` in `backend/this_is_you/extraction/runner.py`. A 10-page scan takes about 20 seconds.
-- **If it fails,** for any reason (a limit, a crash, a blank or garbled page, nothing recognizable), the original file stays stored exactly as it was, the document shows as not read with the reason, and its details can be entered by hand. **Read again** tries once more.
+- **If it fails,** for any reason (a limit, a crash, a blank or garbled page, nothing recognizable), the original file stays stored exactly as it was, the document shows as not read with the reason, and its details can be entered by hand. Password-protected PDFs are never opened: they are stored unchanged and not read. **Read again** tries once more.
 - **Scans read before this existed** are read again once, automatically, the first time the service starts.
 - **Documents that were read by OCR** are not compared as possible duplicates by their text, because two scans of one page never read identically.
 
 ## What the document reader does not handle
 
 
-- **Scanned or image-only PDFs** are read by local OCR, with the limits below. A scan OCR cannot make sense of is stored, viewable and marked not read, with the reason. Enter its details by hand.
+- **Scanned or image-only PDFs** are read by local OCR, with the limits below. Whatever OCR reads is marked "read by OCR", is low confidence, and needs your check. A scan OCR cannot make sense of, and a password-protected PDF, is stored unchanged and marked not read, with the reason. Enter its details by hand.
 - **Password-protected PDFs** are detected and not opened by the reader, even if the password is blank.
 - **Partly readable files** are marked `partial`, for example when some pages are scans. Only the first 30 pages are read.
 - **Non-English documents and unusual layouts** will mostly get no proposal. Rules look for English labels. Finding nothing is reported as nothing. A result split across lines, or a table drawn as an image, is not recognized.
@@ -341,7 +341,7 @@ A Mac that goes to sleep freezes the browser along with everything else, which l
 
 **If a read fails,** the app tries again a few times, then shows what failed with a **Retry** button: no answer from the service, or an error from it. It never shows demo data or an empty archive in place of your records. If a refresh fails during use, your records stay on screen, marked as possibly out of date.
 
-**Signing in.** Every route needs a session except status and sign-in. The passphrase is set only from the command line, so nothing that reaches the service can claim your archive. A device stays signed in for 14 days at most, or until it goes 3 days unused. `npm run backend -- doctor` shows where your archive stands, and `sign-out-everywhere` ends every session.
+**Signing in.** Every route needs a session except status and sign-in. The passphrase is set only from the command line, so nothing that reaches the service can claim your archive. A device stays signed in for 14 days at most, or until it goes 3 days unused. `npm run backend -- doctor` (in the Docker install, `docker compose exec app python -m this_is_you doctor`) shows where your archive stands, and `sign-out-everywhere` ends every session.
 
 **Known limits.** Read [docs/threat-model.md](docs/threat-model.md), which separates websites, other devices, other accounts and a compromised host. The main one: **another program running under your own account can read everything directly**, and no login changes that. Run this under its own account on a dedicated machine. Identity details, the live archive and plain backups are not encrypted by this app, so keep disk encryption on. A PDF is opened by your browser's own viewer, so it is only as safe as that viewer. The dev server is not a hardened production setup.
 

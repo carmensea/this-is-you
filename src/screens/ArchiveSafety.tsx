@@ -1,4 +1,5 @@
 import { useState, type CSSProperties } from 'react';
+import { CommandHelp } from '../components/CommandHelp';
 import { s } from '../components/styles';
 import { fShort } from '../domain/dates';
 import { fmtSize, plural } from '../domain/format';
@@ -188,7 +189,8 @@ export function BackupsSection() {
       </p>
       {backups && !backups.key_configured && (
         <p role="status" style={{ fontSize: 13, color: C.rust, margin: '0 0 8px', maxWidth: 820 }}>
-          Back up now is off until you choose a backup passphrase. On the computer that holds the archive, run: npm run backend -- backup-key set
+          Back up now is off until you choose a backup passphrase. On the computer that holds the archive, run:
+          <CommandHelp args="backup-key set" />
         </p>
       )}
       {backups && <p style={{ margin: '0 0 8px', fontFamily: MONO, fontSize: 12, overflowWrap: 'anywhere', color: C.ink2 }}>{backups.location}</p>}
@@ -233,10 +235,13 @@ export function BackupsSection() {
       })}
       {backups && !backups.backups.length && <p style={{ fontSize: 13, color: C.ink2, margin: '8px 0' }}>No backups yet.</p>}
       <p style={{ fontFamily: MONO, fontSize: 11, color: C.ink3, margin: '8px 0 0' }}>
-        To restore: stop the service, then npm run backend -- restore BACKUP --to FOLDER. A folder that holds files is
-        replaced only after you type its name, and it is moved aside, not deleted.
+        To restore: stop the service, then run:
+        <CommandHelp args="restore BACKUP --to FOLDER" />
+        A folder that holds files is replaced only after you type its name, and it is moved aside, not deleted.
         <br />
-        To write one elsewhere: npm run backend -- backup --to FOLDER. An unencrypted copy needs --plain, and anyone who can read it can read every record.
+        To write one elsewhere, run:
+        <CommandHelp args="backup --to FOLDER" />
+        An unencrypted copy needs --plain, and anyone who can read it can read every record.
       </p>
     </section>
   );
@@ -268,7 +273,8 @@ export function AccessSection() {
       </div>
       <p style={{ margin: '12px 0', fontSize: 13, lineHeight: 1.5, color: C.ink2, maxWidth: 820 }}>
         A device stays signed in for 14 days at most, or until it goes 3 days unused. Sign out everywhere after losing a
-        device. To change the passphrase, run npm run backend -- set-passphrase on the computer that holds the archive.
+        device. To change the passphrase, run this on the computer that holds the archive:
+        <CommandHelp args="set-passphrase" />
       </p>
       {notes.map((note) => (
         <p key={note} role="status" style={{ margin: '0 0 8px', fontSize: 13, lineHeight: 1.5, color: C.rust, maxWidth: 820 }}>

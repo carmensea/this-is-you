@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react';
+import { CommandHelp } from '../components/CommandHelp';
 import { s } from '../components/styles';
 import { openDemoArchive } from '../services/archiveMode';
 import { signIn } from '../services/localArchiveApi';
@@ -57,7 +58,9 @@ export function SignIn({ onSignedIn, expired = false }: { onSignedIn: () => void
         </div>
       </form>
       <p style={{ fontFamily: MONO, fontSize: 11, color: C.ink3, margin: '20px 0 0', maxWidth: 560 }}>
-        Forgotten it? On the computer that holds the archive, run npm run backend -- set-passphrase. Your records are not affected.
+        Forgotten it? On the computer that holds the archive, run:
+        <CommandHelp args="set-passphrase" />
+        Your records are not affected.
       </p>
     </main>
   );

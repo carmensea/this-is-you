@@ -66,12 +66,17 @@ const personalCopy = (maxBytes: number): typeof DEMO_COPY => ({
   readRows: [
     {
       k: 'PDF',
-      text: 'PDFs with real text: document details and common laboratory results are proposed for you to check. Nothing is verified until you accept it.',
+      text: 'PDFs with real text are read directly: document details and common laboratory results are proposed for you to check. Nothing is verified until you accept it.',
     },
     {
       k: 'Scan',
       warn: true,
-      text: 'Scanned, image-only and password-protected PDFs are stored and viewable, but not read. Enter their details by hand.',
+      text: 'Scanned pages are read on this computer by text recognition (OCR, no network), up to 10 pages and about 60 seconds per document. Whatever it reads is marked "read by OCR", is low confidence, and needs your check against the original.',
+    },
+    {
+      k: 'Not read',
+      warn: true,
+      text: 'Password-protected PDFs and pages that cannot be recognized are stored unchanged, but not read. You can enter their details by hand.',
     },
     {
       k: 'Other',
@@ -81,7 +86,7 @@ const personalCopy = (maxBytes: number): typeof DEMO_COPY => ({
   ],
   steps: [
     'The original file is copied into the archive unchanged, with a checksum.',
-    'Text is read on this computer, in a separate process with limits on time and memory. Scanned pages are not read.',
+    'Text is read on this computer, in a separate process with limits on time and memory. Scanned pages are read by OCR on this computer, with the limits above.',
     'Document details and common laboratory results are proposed, each with its source and a confidence level.',
     'You accept, correct or reject each one against the original. Only then is it verified and shown in Biomarkers.',
   ],

@@ -676,7 +676,7 @@ class BackupJobs:
                     _remove(leftover)
             key = self.key
             if key is None:
-                raise BackupProblem("Set a backup passphrase first: npm run backend -- backup-key set. Nothing was written.")
+                raise BackupProblem("Set a backup passphrase first. In the Docker install run docker compose exec app python -m this_is_you backup-key set (in the folder that holds compose.yaml, with sudo if needed); in a development checkout run npm run backend -- backup-key set. Nothing was written.")
             result = create_encrypted_backup(self.settings, root, key, progress)
             check = Check(not result.problems, result.problems)
             _record_check(result.path, check)

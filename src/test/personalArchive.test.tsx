@@ -84,7 +84,8 @@ describe('a real archive shows no fictional data', () => {
     expect(container.textContent).toContain('Nothing is sent anywhere');
     expect(container.textContent).toContain('Nothing is verified until you accept it');
     expect(container.textContent).not.toContain('simulated');
-    expect(container.textContent).not.toContain('text recognition');
+    expect(container.textContent).toContain('read by OCR');
+    expect(container.textContent).toContain('stored unchanged, but not read');
   });
   it('shows a message rather than demo data when the service is down', () => {
     const { container } = render(<ArchiveUnavailable onRetry={() => {}} />);
