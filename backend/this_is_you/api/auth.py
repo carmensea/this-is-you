@@ -18,7 +18,7 @@ class LoginBody(BaseModel):
 
 def _cookie(request: Request) -> dict:
     production = request.app.state.settings.production
-    return {"key": auth.SECURE_COOKIE if production else auth.COOKIE, "path": "/", "httponly": True, "samesite": "strict", "secure": production}
+    return {"key": request.app.state.settings.cookie_name, "path": "/", "httponly": True, "samesite": "strict", "secure": production}
 
 
 def _clear_cookie(request: Request, response: Response) -> None:

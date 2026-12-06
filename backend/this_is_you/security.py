@@ -18,6 +18,7 @@ from .config import Settings
 
 CLIENT_HEADER = b"x-this-is-you-client"
 TAILSCALE_LOGIN_HEADER = b"tailscale-user-login"
+FORWARDED_HOST_HEADER = b"x-forwarded-host"
 ALLOWED_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 PUBLIC = {("GET", "/api/status"), ("POST", "/api/auth/login")}
@@ -60,13 +61,25 @@ def _refusal(scope: Scope, headers: dict[bytes, bytes], settings: Settings) -> s
         return "This service only accepts connections from this computer."
     # A Host check defeats DNS rebinding, where a website points its own name at 127.0.0.1.
     host = headers.get(b"host", b"").decode("latin-1")
-    health_check = scope["method"] == "GET" and scope["path"] == "/api/status" and _hostname(host) in ALLOWED_HOSTS
-    if settings.production:
-        # One exact address, with its port unless that is 443. The container's health check is the only thing that reaches status by another name.
-        if host.lower().removesuffix(":443") != settings.public_host and not health_check:
+    forwarded = headers.get(FORWARDED_HOST_HEADER)
+    if settings.production and settings.socket is not None:
+        # Behind tailscaled's unix-socket proxy the Host it sends is always "localhost", and the authority the browser used
+        # is in X-Forwarded-Host. Only that daemon can reach the socket, and it sets the header itself, so it is trusted here
+        # and nowhere else: over TCP, X-Forwarded-* is never read.
+        if host.lower() != "localhost":
             return "Unrecognized host."
-    elif _hostname(host) not in ALLOWED_HOSTS:
-        return "Unrecognized host."
+        health_check = scope["method"] == "GET" and scope["path"] == "/api/status" and forwarded is None
+        authority = forwarded.decode("latin-1") if forwarded is not None else host
+        if not health_check and authority.lower().removesuffix(":443") != settings.public_host:
+            return "Unrecognized host."
+    else:
+        health_check = scope["method"] == "GET" and scope["path"] == "/api/status" and _hostname(host) in ALLOWED_HOSTS
+        if settings.production:
+            # One exact address, with its port unless that is 443. The container's health check is the only thing that reaches status by another name.
+            if host.lower().removesuffix(":443") != settings.public_host and not health_check:
+                return "Unrecognized host."
+        elif _hostname(host) not in ALLOWED_HOSTS:
+            return "Unrecognized host."
     # Same-site is refused too: another app on this machine or a sibling name is still not this app.
     if headers.get(b"sec-fetch-site") in (b"cross-site", b"same-site") and (scope["method"], scope["path"]) != PROVIDER_RETURN:
         return "Requests from other websites are not allowed."
@@ -88,7 +101,7 @@ def _refusal(scope: Scope, headers: dict[bytes, bytes], settings: Settings) -> s
 
 def _session_token(headers: dict[bytes, bytes], settings: Settings) -> str | None:
     # Cookies ignore ports, so other local apps' cookies arrive here too. This parser tolerates whatever they hold.
-    return cookie_parser(headers.get(b"cookie", b"").decode("latin-1")).get(auth.SECURE_COOKIE if settings.production else auth.COOKIE)
+    return cookie_parser(headers.get(b"cookie", b"").decode("latin-1")).get(settings.cookie_name)
 
 
 def _is_app_file(scope: Scope, settings: Settings) -> bool:

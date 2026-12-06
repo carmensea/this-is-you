@@ -256,3 +256,17 @@ def test_unusable_ocr_on_one_page_keeps_the_text_layer_summary(tmp_path):
     assert result.pages_with_text == 1 and result.ocr_pages == [] and result.status == "partial"
     assert result.text_sha256 and len(result.text_sha256) == 64
     assert result.ocr_note
+
+
+@pytest.mark.parametrize("make", [pdfs.form_scan_pdf, pdfs.inline_scan_pdf], ids=["image_in_form_xobject", "inline_image"])
+def test_a_scan_whose_picture_is_not_a_top_level_image_is_read_by_ocr(tmp_path, make):
+    result = read(tmp_path, make(REPORT))
+    assert result.ocr_pages == [1] and result.lab_rows and result.status != "image_only"
+
+
+def test_an_empty_or_blank_page_never_starts_recognition(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ocr.Recognizer, "_load", lambda self: calls.append(1))
+    assert read(tmp_path, pdfs.scanned_pdf(blank_page())).ocr_pages == []
+    assert read(tmp_path, pdfs.text_pdf([])).status == "no_text"
+    assert calls == []

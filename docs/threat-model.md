@@ -132,7 +132,7 @@ Login, sandboxing and CSRF protection do not apply to it. The only real defenses
 **Done and tested against a stand-in HTTPS proxy on real Linux:**
 
 - `__Host-` cookie, Secure, HttpOnly and SameSite=Strict. A browser really accepted it.
-- One exact Host and one exact Origin in production. Forwarded headers are ignored.
+- One exact Host and one exact Origin in production. Over TCP forwarded headers are ignored. Behind the socket, tailscaled sends Host: localhost and the browser's authority in X-Forwarded-Host, which must equal the public host exactly; the session cookie is named `__Host-tiy_session_<port>`.
 - The service stays on loopback. No port is published, and another container or the machine's own LAN address cannot reach it.
 - The app is served by the service under a content policy, with no dev server in production.
 - A dedicated unprivileged account for each service, with a read-only filesystem and no capabilities.

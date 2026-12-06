@@ -20,6 +20,7 @@ MAX_DPI = 200  # Whatever a caller asks for.
 MAX_SIDE_PIXELS = 2400
 MAX_PIXELS = 6_000_000  # About a US Letter page at 200 dpi, which is 3.74 million, with room to spare.
 MIN_LINE_SCORE = 0.5  # RapidOCR drops lines it scores lower than this.
+BLANK_SCORE = -1.0  # Returned for a page that draws as one flat colour, so no recognition was run.
 MIN_PAGE_SCORE = 0.7  # A page whose lines average lower is more likely noise than text.
 
 
@@ -106,7 +107,7 @@ class Recognizer:
         finally:
             page.close()
         if float(picture.std()) < 1.0:
-            return "", 0.0  # One flat colour: a blank page, and not worth loading the models for.
+            return "", BLANK_SCORE  # One flat colour: a blank page, and not worth loading the models for.
         if self._engine is None:
             self._engine = self._load()
         result = self._engine(picture)

@@ -122,6 +122,15 @@ def _has_image(page) -> bool:
         return False
 
 
+def _has_marks(page) -> bool:
+    """False for a page with no drawing instructions at all, which is cheaply known to be empty without drawing it."""
+    try:
+        contents = page.get_contents()
+        return contents is not None and len(contents.get_data().strip()) > 0
+    except Exception:
+        return True  # Unknown: let the bounded render decide.
+
+
 def read_pdf(source, limits: dict, today: date) -> dict:
     from pypdf import PdfReader
 
@@ -139,7 +148,8 @@ def read_pdf(source, limits: dict, today: date) -> dict:
         return summary
 
     pages: list[tuple[int, str]] = []
-    scanned: list[int] = []  # Pages that are only a picture, in order.
+    scanned: list[int] = []  # Pages with no usable text layer that may be a picture, in order.
+    has_image: set[int] = set()
     chars, failed = 0, 0
     to_read = min(page_count, limits["max_pages"])
     truncated = page_count > to_read
@@ -159,8 +169,14 @@ def read_pdf(source, limits: dict, today: date) -> dict:
             truncated = truncated or len(text) == room
             chars += len(text)
             pages.append((number + 1, text))
-        elif _has_image(page):
-            scanned.append(number + 1)
+        else:
+            # A picture may be a top-level image, inside a Form XObject, or inline (BI/ID/EI), so any page without a
+            # usable text layer is a candidate, except a page with a little text and no picture (not a scan). Pages with no drawing at all are skipped here, and blank renders below.
+            image = _has_image(page)
+            if image:
+                has_image.add(number + 1)
+            if image or (not text.strip() and _has_marks(page)):
+                scanned.append(number + 1)
 
     summary.update(pages_read=to_read, pages_failed=failed, truncated=truncated)
     wanted = limits.get("ocr_pages", 0)
@@ -168,8 +184,10 @@ def read_pdf(source, limits: dict, today: date) -> dict:
     if scanned and wanted > 0:
         # Everything that has text is finished first, so that a limit hit while recognizing costs only the scanned pages.
         GUARD["fallback"] = _finish(dict(summary), reader, pages, [], len(scanned), today)
-        found, note = _recognize(data, scanned, wanted, limits, chars)
+        found, note, blank = _recognize(data, scanned, wanted, limits, chars)
         GUARD["fallback"] = None
+        # A blank page with no picture on it is just an empty page, not an unread scan.
+        scanned = [n for n in scanned if n not in blank or n in has_image]
         pages = sorted(pages + found)
         ocr_numbers = [n for n, _ in found]
         failed += len(scanned) - len(found)
@@ -194,11 +212,12 @@ def read_pdf(source, limits: dict, today: date) -> dict:
     return result
 
 
-def _recognize(data: bytes, scanned: list[int], wanted: int, limits: dict, chars: int) -> tuple[list[tuple[int, str]], str | None]:
+def _recognize(data: bytes, scanned: list[int], wanted: int, limits: dict, chars: int) -> tuple[list[tuple[int, str]], str | None, set[int]]:
     """Reads the scanned pages with the local recognizer. Returns the pages it could read, and why it stopped early, if it did."""
     from . import ocr
 
     found: list[tuple[int, str]] = []
+    blank: set[int] = set()
     note = None
     started = time.monotonic()
     # From here the time and processor allowances are the scanned-page ones, counted from now.
@@ -208,9 +227,9 @@ def _recognize(data: bytes, scanned: list[int], wanted: int, limits: dict, chars
     try:
         recognizer = ocr.Recognizer(data)
     except ocr.OcrUnavailable as problem:
-        return [], str(problem)
+        return [], str(problem), blank
     except Exception:
-        return [], "Text recognition could not start."
+        return [], "Text recognition could not start.", blank
     todo = scanned[:wanted]
     if len(scanned) > wanted:
         note = f"Only the first {wanted} of {len(scanned)} scanned pages were read by text recognition."
@@ -228,11 +247,14 @@ def _recognize(data: bytes, scanned: list[int], wanted: int, limits: dict, chars
             continue
         except Exception:
             continue
+        if score == ocr.BLANK_SCORE:
+            blank.add(number)
+            continue
         room = limits["max_chars"] - chars - sum(len(t) for _, t in found)
         usable = sum(c.isalnum() for c in text) >= MIN_TEXT_CHARS and score >= ocr.MIN_PAGE_SCORE
         if usable and room > 0:
             found.append((number, text[:room]))
-    return found, note
+    return found, note, blank
 
 
 def _finish(summary: dict, reader, pages: list[tuple[int, str]], ocr_numbers: list[int], scanned_count: int, today: date) -> dict:

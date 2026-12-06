@@ -861,7 +861,7 @@ def production(data_dir: Path, tmp_path: Path, signed_in: bool = True) -> TestCl
     client = TestClient(app, base_url=f"https://{HOST}", client=("127.0.0.1", 50000))
     auth.set_passphrase(app.state.sessions, PASSPHRASE)
     if signed_in:
-        client.cookies.set(auth.SECURE_COOKIE, auth.create_session(app.state.sessions))
+        client.cookies.set(auth.secure_cookie_name(ORIGIN), auth.create_session(app.state.sessions))
     return client
 
 
@@ -870,7 +870,7 @@ def test_production_signs_in_with_a_secure_host_only_cookie(data_dir, tmp_path):
     answer = client.post("/api/auth/login", json={"passphrase": PASSPHRASE}, headers={**CLIENT_HEADERS, "origin": ORIGIN})
     assert answer.status_code == 204
     cookie = answer.headers["set-cookie"]
-    assert cookie.startswith("__Host-tiy_session=") and "Secure" in cookie and "HttpOnly" in cookie and "SameSite=strict" in cookie and "Path=/" in cookie and "Domain" not in cookie
+    assert cookie.startswith(f"{auth.secure_cookie_name(ORIGIN)}=") and "Secure" in cookie and "HttpOnly" in cookie and "SameSite=strict" in cookie and "Path=/" in cookie and "Domain" not in cookie
     assert client.get("/api/documents").status_code == 200
 
 
@@ -1126,7 +1126,7 @@ def test_production_will_not_back_up_to_an_empty_mount_point(data_dir, tmp_path,
     (web / "index.html").write_text("x")
     app = create_app(Settings(data_dir=data_dir, public_origin=ORIGIN, web_dir=web, backups_dir_override=mount_point))
     client = TestClient(app, base_url=f"https://{HOST}", client=("127.0.0.1", 50000))
-    client.cookies.set(auth.SECURE_COOKIE, auth.create_session(app.state.sessions))
+    client.cookies.set(auth.secure_cookie_name(ORIGIN), auth.create_session(app.state.sessions))
     backup_crypto.save_key(backup_crypto.make_key(KEY), app.state.settings.backup_key_path)
     monkeypatch.setattr(backup_crypto, "_LOG2_N", 12)
     assert client.post("/api/backups", headers=CLIENT_HEADERS).status_code == 202
@@ -1172,3 +1172,22 @@ def test_a_database_error_never_carries_the_values_it_was_given(tmp_path):
         c.execute(text("INSERT INTO t VALUES (:v)"), {"v": secret})
     told = "".join(traceback.format_exception(raised.value))
     assert "UNIQUE" in told and "hidden" in told and secret not in told
+
+
+def test_session_cookie_name_follows_the_port_so_production_and_staging_never_collide(data_dir, tmp_path):
+    assert auth.secure_cookie_name("https://voyager.example.ts.net:8450") == "__Host-tiy_session_8450"
+    assert auth.secure_cookie_name("https://voyager.example.ts.net:8451") == "__Host-tiy_session_8451"
+    assert auth.secure_cookie_name("https://voyager.example.ts.net") == "__Host-tiy_session_443"
+    staging = "https://voyager.example.ts.net:8451"
+    app = create_app(Settings(data_dir=data_dir, public_origin=staging))
+    client = TestClient(app, base_url="https://voyager.example.ts.net:8451", client=("127.0.0.1", 50000))
+    auth.set_passphrase(app.state.sessions, PASSPHRASE)
+    answer = client.post("/api/auth/login", json={"passphrase": PASSPHRASE}, headers={**CLIENT_HEADERS, "origin": staging})
+    cookie = answer.headers["set-cookie"]
+    assert cookie.startswith("__Host-tiy_session_8451=") and "Secure" in cookie and "HttpOnly" in cookie and "SameSite=strict" in cookie
+    assert client.get("/api/documents").status_code == 200
+    # A session cookie made for another port of the same hostname is not accepted here.
+    token = client.cookies["__Host-tiy_session_8451"]
+    other = TestClient(app, base_url="https://voyager.example.ts.net:8451", client=("127.0.0.1", 50000))
+    other.cookies.set("__Host-tiy_session_8450", token)
+    assert other.get("/api/documents").status_code == 401
