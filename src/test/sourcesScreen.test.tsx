@@ -48,7 +48,7 @@ const fromProvider = (over: Partial<LabObservation> = {}): LabObservation => ({
 } as unknown as LabObservation);
 
 function backend() {
-  return { ...readinessStub(), maxUploadBytes: 1000, listDocuments: vi.fn(async () => []), listObservations: vi.fn(async () => []),
+  return { ...readinessStub(), maxUploadBytes: 1000, connectorsEnabled: true, listDocuments: vi.fn(async () => []), listObservations: vi.fn(async () => []),
     setObservationStatus: vi.fn(async () => ({})), correctObservation: vi.fn(async () => ({})) } as never as DocumentsBackend;
 }
 

@@ -207,7 +207,9 @@ Urinalysis color and clarity (Yellow, Amber, Clear, Slightly Cloudy, Turbid and 
 
 ## Connected sources
 
-**Settings** opens Connected sources: read-only SMART on FHIR connections to Epic organizations. It is in development. The code lists only Epic's sandbox, with its fictional patients. A real health system is added in a file beside your own archive, never in this repository (see below), and is shown as planned until a production registration is approved.
+**Paused by default.** Connected sources, and every connection to an outside provider, is off. Nothing is contacted, the connection routes do not exist, and Settings is hidden. The code is kept for later. Start the service with `THIS_IS_YOU_CONNECTORS=on` only to work on it.
+
+When on, **Settings** opens Connected sources: read-only SMART on FHIR connections to Epic organizations. It is in development. The code lists only Epic's sandbox, with its fictional patients. A real health system is added in a file beside your own archive, never in this repository (see below), and is shown as planned until a production registration is approved.
 
 - **You sign in on the provider's own page.** This app never asks for, sees or stores a MyChart password.
 - **Nothing is imported until you confirm the patient record is yours**, and again if a later sign-in or synchronization shows a different patient or changed details.

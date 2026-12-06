@@ -23,6 +23,7 @@ function backendWith(answer: Answer = {}, documents: DocumentDto[] = []) {
   return {
     ...fakeImportServer(answer),
     maxUploadBytes: 1000,
+    connectorsEnabled: false,
     listDocuments: vi.fn(async () => documents.map(toArchiveDocument)),
     decide: vi.fn(), setReview: vi.fn(), readAgain: vi.fn(),
     listObservations: vi.fn(async () => []),

@@ -38,6 +38,9 @@ class Settings:
     epic_production_client_id: str | None = None
     # Must equal a redirect URI registered on the app. Defaults to the public address, or the development server.
     connector_redirect_uri: str | None = None
+    # Provider connections are paused: off unless THIS_IS_YOU_CONNECTORS is exactly "on". While off, no connector
+    # code runs, the connections routes do not exist, and nothing leaves this computer.
+    connectors_enabled: bool = False
 
     @property
     def production(self) -> bool:
@@ -153,5 +156,6 @@ def load_settings(env: Mapping[str, str] = os.environ) -> Settings:
             epic_nonproduction_client_id=env.get("THIS_IS_YOU_EPIC_NONPRODUCTION_CLIENT_ID") or None,
             epic_production_client_id=env.get("THIS_IS_YOU_EPIC_PRODUCTION_CLIENT_ID") or None,
             connector_redirect_uri=env.get("THIS_IS_YOU_CONNECTOR_REDIRECT_URI") or None,
+            connectors_enabled=env.get("THIS_IS_YOU_CONNECTORS") == "on",
         )
     )

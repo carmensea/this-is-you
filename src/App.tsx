@@ -58,7 +58,7 @@ export function App() {
       {view === 'documents' && (rvDoc ? <ReviewScreen /> : <DocumentsScreen />)}
       {view === 'import' && (rvDoc ? <ReviewScreen /> : <ImportScreen />)}
       {!blocked && view === 'compare' && <CompareScreen />}
-      {view === 'sources' && <SourcesScreen />}
+      {view === 'sources' && store.connectorsEnabled && <SourcesScreen />}
     </div>
   );
 }

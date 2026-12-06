@@ -62,6 +62,8 @@ export interface GroupApproval {
 
 export interface DocumentsBackend {
   maxUploadBytes: number;
+  /** Provider connections are paused unless the service says otherwise. */
+  connectorsEnabled: boolean;
   listDocuments(): Promise<ArchiveDocument[]>;
   decide(id: string, field: MetadataFieldKey, decision: FieldDecision): Promise<ArchiveDocument>;
   setReview(id: string, complete: boolean): Promise<ArchiveDocument>;
