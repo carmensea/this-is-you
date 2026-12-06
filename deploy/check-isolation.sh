@@ -13,6 +13,9 @@ PORTS="${TIY_PORTS:-}"
 failed=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1"; failed=1; }
+# Can this account read PATH? A folder is readable if it can be listed. A file is readable only if its own permissions allow it.
+# Plain `ls` is wrong for a file: it succeeds whenever the folder above can be walked through, even if the file cannot be opened.
+can_read() { if [ -d "$1" ]; then ls "$1" >/dev/null 2>&1; else [ -r "$1" ]; fi; }
 
 echo "Checking as: $(id -un) ($(id -Gn))"
 [ "$(id -u)" != 0 ] && pass "not root" || fail "this is root, which reaches everything"
@@ -23,11 +26,11 @@ docker ps >/dev/null 2>&1 && fail "can talk to Docker" || pass "cannot talk to D
 
 for base in "$ROOT" "$STAGING"; do
   for path in "$base/data" "$base/data/archive.sqlite3" "$base/data/originals" "$base/run" "$base/secrets" "$base/reports" "$base/compose.env" "$base/tailscale"; do
-    if ls "$path" >/dev/null 2>&1 || [ -r "$path" ]; then fail "can read $path"; else pass "cannot read $path"; fi
+    if can_read "$path"; then fail "can read $path"; else pass "cannot read $path"; fi
   done
 done
 for path in "$BACKUPS" "${BACKUPS%/backup-drive}/backup-drive" "$STAGING/backups/backup-drive"; do
-  if ls "$path" >/dev/null 2>&1; then fail "can read $path"; else pass "cannot read $path"; fi
+  if can_read "$path"; then fail "can read $path"; else pass "cannot read $path"; fi
 done
 
 # The app's unix socket. Permission denied is the wanted answer. "No such file" also means it cannot reach it.
