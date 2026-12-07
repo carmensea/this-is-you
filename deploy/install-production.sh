@@ -525,7 +525,7 @@ step "7b. Local isolation checks before publishing (agent account, containers, o
 report="$REPORTS/readiness-$(date -u +%Y%m%dT%H%M%SZ).txt"
 # One call, so the same environment (root, backup parent, node name) reaches the checker in every stage.
 verify() { # STAGE: pre or post
-  env TIY_ROOT="$ROOT" TIY_BACKUP_PARENT="$PARENT" TIY_TS_HOSTNAME="$TS_HOST" TIY_MAIN_SERVE_BEFORE="$([ "$main_snap" = 1 ] && echo "$main_before")" "$HERE/verify-readiness.sh" "--$mode" --agent-user "$agent_user" --stage "$1"
+  env TIY_ROOT="$ROOT" TIY_BACKUP_PARENT="$PARENT" TIY_TS_HOSTNAME="$TS_HOST" TIY_TS_UDP_PORT="$TS_UDP" TIY_MAIN_SERVE_BEFORE="$([ "$main_snap" = 1 ] && echo "$main_before")" "$HERE/verify-readiness.sh" "--$mode" --agent-user "$agent_user" --stage "$1"
 }
 if [ "$skip_verify" = 1 ]; then say "SKIPPED (--skip-verify). Publishing without the pre-publish checks; the final exit status will be non-zero."
 elif [ "$dry" = 1 ]; then say "DRY-RUN would run: $HERE/verify-readiness.sh --$mode --agent-user $agent_user --stage pre (aborts before publishing if any check fails), saving to $report"; TIY_TS_HOSTNAME="$TS_HOST" "$HERE/verify-readiness.sh" "--$mode" --stage pre --dry-run | sed 's/^/    | /'
