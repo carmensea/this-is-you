@@ -54,7 +54,9 @@ run subst fail "Samba substitution"
 run nopaths pass "^PASS.*no Samba share paths"
 run nopaths pass "RESULT"
 run nopaths pass "^PASS.*protected children"
-run docker fail "docker-group member alice"
+run docker pass "^NOTE.*docker-group member alice.*root-equivalent"
+dout="$(CHECK_SAMBA_FIXTURE="$T/fx-docker" bash "$SCRIPT" --archive-root "$T/archive" --backup-parent "$T/backups" --staging-root "$T/staging" --tailscale-state "$T/ts" 2>&1)"
+if printf '%s\n' "$dout" | grep -qE '^FAIL|^PASS.*docker-group'; then echo "not ok - docker case printed FAIL or PASS for the docker group"; RC=1; else echo "ok - docker case is a NOTE only"; fi
 
 # Unprivileged, no Samba or no access: must exit 0 without PASS claims about unchecked things
 out="$(PATH=/nonexistent:/usr/bin:/bin bash "$SCRIPT" --archive-root "$T/archive" --backup-parent "$T/backups" 2>&1)"; rc=$?

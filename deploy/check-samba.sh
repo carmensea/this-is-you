@@ -255,7 +255,7 @@ else
     cand="$users $(val "$s" "write list") $(val "$s" "valid users")"
     cand="$(printf '%s' "$cand" | tr ',' ' ')"
     for u in $dock; do
-      case " $cand " in *" $u "*) fail "[$s] is writable and docker-group member $u can use Samba (docker group = root equivalent)"; dbad=1 ;; esac
+      case " $cand " in *" $u "*) note "[$s] is writable and docker-group member $u can use Samba. Docker group = root-equivalent for that account. This does not expose the archive through Samba, but anyone who obtains that Samba login can write this share; consider a Samba-only account that is not in the docker group"; dbad=1 ;; esac
     done
   done
   [ "$dbad" -eq 0 ] && pass "no writable share is usable by a docker-group member"
