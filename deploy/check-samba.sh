@@ -236,7 +236,8 @@ else
         elif command -v runuser >/dev/null 2>&1; then
           runuser -u "$u" -- test -r "$d" 2>/dev/null && rd=1
           runuser -u "$u" -- test -w "$d" 2>/dev/null && rd=1
-          runuser -u "$u" -- test -x "$d" 2>/dev/null && rd=1
+          # The backup mount point is 0711 while no drive is mounted (the app must see that it is empty): entering it is expected.
+          [ "${PROBE_NAMES[$i]}" = "backup-drive" ] || { runuser -u "$u" -- test -x "$d" 2>/dev/null && rd=1; }
         else note "runuser not available: cannot test $u"; fi
         if [ "$rd" -eq 1 ]; then fail "Samba user $u can read, write or enter ${PROBE_NAMES[$i]} $d"; ok=0; fi
       done

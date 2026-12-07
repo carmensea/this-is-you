@@ -333,7 +333,9 @@ if [ "$mode" = production ]; then
     ensure_marker
     say "backup drive ready at $DRIVE"
   else
-    run install -d -m 0700 -o root -g root "$DRIVE"
+    # 0711, not 0700: the app runs its own startup checks on this path and must be able to see that it is empty (a 0700 root folder
+    # made it crash with "permission denied"). Nobody can list it and the app cannot write to it, so backups fail loudly, never silently.
+    run install -d -m 0711 -o root -g root "$DRIVE"
     say "NOTE: nothing is mounted at $DRIVE. The install goes on, and BACKUPS ARE OFF until you mount a drive there and run this again."
   fi
 else
