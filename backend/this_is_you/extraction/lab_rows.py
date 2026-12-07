@@ -254,11 +254,25 @@ def _assess(name: str, cells: _Cells, extra: list[str] | None = None) -> tuple[l
     return issues, LOW if issues or test is None else (HIGH if cells.reference else MEDIUM)
 
 
+def _strip_dash_tail(words: list[str]) -> list[str]:
+    """Drops what a drawn table prints after the result: dashes for an empty reference or flag, and a short lab code."""
+    kept = list(words)
+    if kept and (_LAB_CODE.match(kept[-1]) or kept[-1].lower() in {"lab", "laboratory"}):
+        was_lab = kept.pop().lower() in {"lab", "laboratory"}
+        if was_lab and len(kept) > 1 and kept[-1][:1].isupper() and kept[-2] in _DASHES:
+            kept.pop()  # "Fictional Lab"
+    dashes = 0
+    while len(kept) > 1 and kept[-1] in _DASHES:
+        kept.pop()
+        dashes += 1
+    return kept if dashes else list(words)
+
+
 def _parse_row(line: Line, today: date, table: bool = False, order: str | None = None) -> LabRow | None:
     text = _normalize_spacing(line.text)
     if _DATE_LIKE.search(text):
         return None
-    words = text.split()
+    words = _strip_dash_tail(text.split()) if table else text.split()
     known = longest_known_prefix(words)
     index = known
     if not known:

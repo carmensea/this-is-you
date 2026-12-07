@@ -26,7 +26,7 @@ def test_a_two_word_value_that_wraps_is_one_value():
     assert row.value == "wordone wordtwo"
     assert row.confidence == "low" and any("word rather than a number" in i for i in row.issues)
     assert "wordtwo" in row.source and "wordone" in row.source
-    assert set(found) == {"UA Other", "UA Fictional Test", "UA Salt"}
+    assert set(found) == {"UA Other", "UA Fictional Test", "UA Gravity", "UA Salt"}
 
 
 def test_a_value_wrapped_over_three_lines():
@@ -80,3 +80,24 @@ def test_wrapped_value_in_a_real_pdf():
         found = {r["name"]: r for r in extract(path, Limits(), TODAY).lab_rows}
     assert found["UA Fictional Test"]["value"] == "wordone wordtwo"
     assert found["UA Other"]["value"] == "neg" and found["UA Salt"]["value"] == "neg"
+
+
+def test_a_numeric_row_with_dash_placeholders_reads():
+    row = rows(GRAVITY)["UA Gravity"]
+    assert (row.value, row.reference, row.flag, row.unit) == ("1.005", None, None, None)
+    row = rows("UA Salt   5   mg/dL   —   Lab")["UA Salt"]
+    assert (row.value, row.unit, row.reference, row.flag) == ("5", "mg/dL", None, None)
+    row = rows("UA Gravity | 1.005 | — | — | ABC")["UA Gravity"]
+    assert row.value == "1.005"
+
+
+def test_a_numeric_row_with_a_real_reference_and_flag_is_unchanged():
+    row = rows("Glucose 92 mg/dL 70-99 H — Lab")["Glucose"]
+    assert (row.value, row.unit, row.reference, row.flag) == ("92", "mg/dL", "70-99", "H")
+
+
+def test_a_numeric_row_right_after_a_wrapped_word_value():
+    found = rows(WRAPPED, "wordtwo", GRAVITY, SALT)
+    assert found["UA Fictional Test"].value == "wordone wordtwo"
+    assert found["UA Gravity"].value == "1.005"
+    assert found["UA Salt"].value == "neg"
