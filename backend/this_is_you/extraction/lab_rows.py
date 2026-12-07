@@ -41,6 +41,23 @@ _NOISE_START = re.compile(r"^(page|phone|fax|tel|dob|mrn|id|account|acct|suite|z
 _TABLE_NOISE_START = re.compile(r"^(results?|components?|standard|normal|reference|ref|value|your|flag|units?|comments?|notes?|interpretation|narrative|ordered|ordering|authorizing|authorized|provider|performing|performed|lab|laboratory|site|location|released|printed|view|sent|resulted|see|this|the|please|if|for|from|by|and|or|no|not|test|tests)\b", re.I)
 # A per-volume unit this app has no spelling for is still printed as one, and is kept exactly as printed. Only inside a table.
 _UNIT_SHAPE = re.compile(r"^(?:x?10[\^*eE(]?\d+\)?|[a-zA-Zµμ]{1,8})/(?:u|µ|μ|mc|m|d|n|p|f)?[Ll]$")
+# Who performed or ordered a test is never the test. Checked only for names the test list does not know.
+_ORGANISATION = re.compile(
+    r"\b(?:diagnostics?|laborator(?:y|ies)|labs?|medical|hospitals?|clinics?|health|healthcare|pathology|services?|associates|llc|inc|corp|quest|labcorp|centers?|centres?|university)\b"
+    r"|\b(?:MD|DO|NP|PA|RN)\b",
+    re.I,
+)
+_TITLE_CODES = re.compile(r"\b(?:MD|DO|NP|PA|RN)\b")
+
+
+def _is_organisation(name: str) -> bool:
+    """A laboratory, hospital, clinic, provider or service name. A known test name is never one."""
+    if find_test(name) is not None:
+        return False
+    found = _ORGANISATION.search(name)
+    return bool(found) and (found[0].lower() not in ("md", "do", "np", "pa", "rn") or bool(_TITLE_CODES.search(name)))
+
+
 _WORD_RESULTS = {
     "negative", "positive", "normal", "abnormal", "none seen", "not detected", "detected", "nonreactive", "non-reactive", "reactive", "trace",
     # Graded amounts, as urine sediment is reported.
@@ -251,6 +268,8 @@ def _parse_row(line: Line, today: date, table: bool = False, order: str | None =
         if index == 0 or index == len(words) or index > 7 or not words[0][0].isalpha() or _NOISE_START.match(words[0]) or any(":" in w for w in words[:index]):
             return None
     name = " ".join(words[:index]).strip(" .:;*")
+    if _is_organisation(name):
+        return None
     cells = _Cells(order=order, explicit_limit=bool(_LIMIT_WORDING.search(line.text)))
     _read_words(words[index:], cells, table)
     if cells.value is None:
@@ -302,14 +321,31 @@ def _split_labels(text: str) -> list[tuple[str | None, str]]:
     return split
 
 
+_DASHES = {"-", "–", "—", "--"}
+_LAB_CODE = re.compile(r"^[A-Z]{2,5}$")
+
+
+def _trim_columns(rest: str) -> str:
+    """Drops what follows a word range in a drawn table: a dash in the flag column and a short lab code."""
+    tokens = rest.split()
+    if len(tokens) > 1 and _LAB_CODE.match(tokens[-1]) and tokens[-1].lower() not in _WORD_RESULTS:
+        tokens.pop()
+    while len(tokens) > 1 and (tokens[-1] in _DASHES or tokens[-1] in _GLYPHS):
+        tokens.pop()
+    return " ".join(tokens)
+
+
 def _word_row(line: Line, today: date) -> LabRow | None:
-    match = _WORD_ROW.match(line.text)
+    text = _normalize_spacing(line.text)
+    match = _WORD_ROW.match(text)
     appearance = match is None or not _looks_like_name(match[1].strip(" .:;*"), today)
     if appearance:
-        match = _APPEARANCE_ROW.match(line.text)
+        match = _APPEARANCE_ROW.match(text)
         if not match or not _APPEARANCE_NAME.search(match[1]):
             return None
     name, rest = match[1].strip(" .:;*"), match[3]
+    if rest and "|" in line.text:
+        rest = _trim_columns(rest)
     if not _looks_like_name(name, today) or _SENTENCE_VERBS & set(name.lower().split()):
         return None
     if rest and not (_WORD_RANGE_STARTS.match(rest) or rest.lower() in _WORD_RESULTS or (appearance and _is_appearance(name, rest))):
@@ -333,6 +369,7 @@ def _looks_like_name(text: str, today: date) -> bool:
     return (
         len(words) <= 7 and len(text) <= 80 and words[0][0].isalpha() and text.lower() not in _WORD_RESULTS and text.lower() not in _APPEARANCE_WORDS and ":" not in text and not text.endswith((".", "?", "!"))
         and not _NOISE_START.match(words[0]) and not _TABLE_NOISE_START.match(words[0]) and not find_dates(text, today) and not _DATE_LIKE.search(text)
+        and not _is_organisation(text)
     )
 
 
@@ -422,6 +459,12 @@ def _rows_from_lines(lines: list[Line], today: date) -> list[LabRow]:
         row, pending = pending, None
         # A heading such as "CBC with Differential" has a name and nothing else. A row needs at least something measured.
         if row is None or not (row.has_anything() or row.unread) or len(rows) >= MAX_ROWS:
+            return
+        # A name that never got a value is dropped. Only a known test, or a name with a printed range (so it is a result
+        # whose value could not be read), is kept for the person to fill in. A flag or unit alone is no reason to keep it.
+        if row.cells.value is None and not row.unread and (_is_organisation(row.name) or (find_test(row.name, row.cells.unit) is None and row.cells.reference is None)):
+            return
+        if _is_organisation(row.name):
             return
         extra = ["This result continues across a page break. Check the name and value belong together."] if row.last_page != row.first.page else []
         issues, confidence = _assess(row.name, row.cells, extra)
