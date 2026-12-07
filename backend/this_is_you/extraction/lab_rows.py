@@ -355,6 +355,54 @@ def _word_row(line: Line, today: date) -> LabRow | None:
     return LabRow(name, cells.value, None, cells.reference, None, None, None, line.page, line.index + 1, line.text[:200], confidence, issues)
 
 
+_WORD_ISSUE = "This result is a word rather than a number, so it will not be graphed."
+_VALUE_WORD = re.compile(r"^[a-z][a-z'-]*$")
+
+
+def _dash_word_row(line: Line, today: date) -> LabRow | None:
+    """A word result in a drawn table whose other cells print as dashes: "Name   word   —   —   Lab".
+
+    The value cell is the run of lowercase words just before the dashes (and any unit-only reference). Names are
+    capitalised, so the first capitalised word ends the run. A value that wraps is finished by _wrapped_value.
+    """
+    text = _normalize_spacing(line.text)
+    tokens = text.split()
+    unit = None
+    dashes = 0
+    if tokens and (_LAB_CODE.match(tokens[-1]) or tokens[-1].lower() in {"lab", "laboratory"}):
+        was_lab = tokens.pop().lower() in {"lab", "laboratory"}
+        if was_lab and len(tokens) > 1 and tokens[-1][:1].isupper() and tokens[-2] in _DASHES | _GLYPHS:
+            tokens.pop()  # "Fictional Lab"
+    while tokens and (tokens[-1] in _DASHES or tokens[-1] in _GLYPHS or tokens[-1].lower() in UNIT_WORDS or _UNIT_SHAPE.match(tokens[-1])):
+        word = tokens.pop()
+        if word in _DASHES:
+            dashes += 1
+        elif word not in _GLYPHS and unit is None:
+            unit = word
+    start = len(tokens)
+    while start > 1 and start > len(tokens) - 3 and _VALUE_WORD.match(tokens[start - 1]):
+        start -= 1
+    if not dashes or start == len(tokens) or start == 0 or _DATE_LIKE.search(text):
+        return None
+    name, value = " ".join(tokens[:start]).strip(" .:;*"), " ".join(tokens[start:])
+    if not _looks_like_name(name, today) or _SENTENCE_VERBS & set(name.lower().split()):
+        return None
+    cells = _Cells(value=value, unit=unit)
+    issues, confidence = _assess(name, cells)
+    if _WORD_ISSUE not in issues:
+        issues.append(_WORD_ISSUE)
+    return LabRow(name, value, unit, None, None, None, None, line.page, line.index + 1, line.text[:200], LOW, issues)
+
+
+def _wrapped_value(text: str) -> bool:
+    """The rest of a value cell that wrapped: one to three lowercase words, no digits, not a label or a sentence."""
+    words = text.split()
+    return (
+        1 <= len(words) <= 3 and all(_VALUE_WORD.match(w) for w in words) and not _is_header(text)
+        and not (_SENTENCE_VERBS & set(words)) and not _STRONG.search(text) and not _WEAK_COLON.match(text)
+    )
+
+
 def _unread_cell(text: str) -> bool:
     """Short and shaped like a value, but not readable as one, such as "0-2/HPF0-5/HPF". Words are never taken for one."""
     return (text[0].isdigit() or text[0] in "<>≤≥+-") and len(text.split()) <= 4 and not _DATE_LIKE.search(text)
@@ -473,7 +521,14 @@ def _rows_from_lines(lines: list[Line], today: date) -> list[LabRow]:
         c = row.cells
         add(LabRow(row.name, c.value or "", c.unit, c.reference, c.flag, None, None, row.first.page, row.first.index + 1, " | ".join(row.parts)[:200], confidence, issues))
 
+    wrapping: LabRow | None = None  # The last word row whose value cell may continue on the next line.
     for line in lines:
+        previous, wrapping = wrapping, None
+        if previous is not None and _wrapped_value(line.text) and len(previous.value.split()) < 6:
+            previous.value += " " + line.text
+            previous.source = f"{previous.source} | {line.text}"[:200]
+            wrapping = previous
+            continue
         if found := _labeled_date(_COLLECTED, line.text, today):
             finish_pending()
             # A repeated page heading says the same thing again. A different line, even on one day, is another collection.
@@ -539,6 +594,8 @@ def _rows_from_lines(lines: list[Line], today: date) -> list[LabRow]:
 
         # A whole row on one line.
         row = _parse_row(line, today, table=True, order=order) or _word_row(line, today)
+        if row is None and (row := _dash_word_row(line, today)) is not None:
+            wrapping = row
         if row is not None:
             finish_pending()
             add(row)
