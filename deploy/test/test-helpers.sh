@@ -59,6 +59,16 @@ t "udp: a requested port recorded by another deployment is refused" 1 tiy_pick_u
 eq "udp: a free requested port is used" "$(tiy_pick_udp_port "$TMPD0/rec" new "$TMPD0/used" 41800)" 41800
 t "udp: non-numeric request refused" 1 tiy_pick_udp_port "$TMPD0/rec" new "$TMPD0/used" 41x
 
+# --- loopback listener classification (device lo counts as loopback; anything else does not)
+for a in 0.0.0.0%lo:48172 '[::]%lo:1' 127.0.0.1:80 '[::1]:80' 127.0.0.53%lo:53; do t "loopback listener: $a" 0 tiy_is_loopback_listener "$a"; done
+for a in 192.0.2.10:22 0.0.0.0:48172 '[::]:48172' '[::]:1' 0.0.0.0%eth0:80 0.0.0.0%tailscale0:80 '[2001:db8::1]:80' 0.0.0.0%lo0:80; do t "not loopback listener: $a" 1 tiy_is_loopback_listener "$a"; done
+
+# --- UDP port: the installer passes TIY_TS_UDP_PORT before any record exists; standalone runs fall back to the record; neither means empty
+eq "udp: env wins with no record" "$(TIY_DEPLOY_D="$TMPD0/none" TIY_TS_UDP_PORT=41650 bash -c '. "$0"; tiy_configure staging; echo "$TS_UDP"' "$DEPLOY/lib.sh")" 41650
+eq "udp: record used when no env" "$(TIY_DEPLOY_D="$TMPD0/rec" bash -c '. "$0"; tiy_configure production; echo "$TS_UDP"' "$DEPLOY/lib.sh")" 41700
+eq "udp: neither is empty" "$(TIY_DEPLOY_D="$TMPD0/none" bash -c '. "$0"; tiy_configure production; echo "$TS_UDP"' "$DEPLOY/lib.sh")" ""
+t "installer passes TS_UDP to verify-readiness" 0 grep -q 'TIY_TS_UDP_PORT="\$TS_UDP".*verify-readiness.sh' "$DEPLOY/install-production.sh"
+
 # --- hostname and origin come from the node's own status JSON, never guessed
 tmp="$(mktemp -d)"; trap 'chmod -R u+w "$tmp"; rm -rf "$tmp"' EXIT
 cat >"$tmp/run.json" <<'J'

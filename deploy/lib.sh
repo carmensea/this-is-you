@@ -420,6 +420,16 @@ tiy_record_render() {
     "$PROJECT" "$TS_HOST" "$TS_UDP" "$ROOT" "$DATA" "$RUN" "$SOCKET" "$PARENT" "$TS_DIR"
 }
 
+# tiy_is_loopback_listener ADDR: succeeds for an `ss -ltn` local address that is loopback only: 127.0.0.0/8, ::1, or any address
+# bound to the loopback DEVICE (0.0.0.0%lo:PORT, [::]%lo:PORT). A bare 0.0.0.0:PORT or [::]:PORT is NOT loopback.
+tiy_is_loopback_listener() {
+  case "$1" in
+    127.*|\[::1\]*|::1*|\[127.*) return 0 ;;
+    *%lo:*|*%lo\]:*) return 0 ;;
+  esac
+  return 1
+}
+
 # tiy_record_get FILE KEY: prints the value of KEY from a key=value record; fails if absent.
 # Legacy two-number "UID PORT" records are NOT read: they carry no paths, so nothing could be checked against them, and
 # tiy_check_overlap refuses them with rewrite instructions. Records of the old host-node design (uid, port, paths) are read.

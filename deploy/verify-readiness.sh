@@ -246,9 +246,23 @@ if [ -r "$SS_BEFORE" ]; then
   comm -13 <(sort -u "$SS_BEFORE") "$tmp/ss-now" >"$tmp/ss-new"
   # New loopback listeners are other local processes. The host's own tailnet interface belongs to the host node, not to us:
   # this node is userspace and opens no TCP listener at all.
-  unexpected="$(grep -vE '^(127\.|\[::1\]|::1)' "$tmp/ss-new" | grep -vE '%tailscale0:|^\[?fd7a:' | wc -l)"
-  [ "$unexpected" = 0 ] && ok "no new TCP listener on any non-tailscale, non-loopback address" || bad "$unexpected new listener(s) on other addresses: $(grep -vE '^(127\.|\[::1\]|::1)' "$tmp/ss-new" | grep -vE '%tailscale0:|^\[?fd7a:' | tr '\n' ' ')"
-  note "$(grep -cE '^(127\.|\[::1\]|::1)' "$tmp/ss-new") new loopback listener(s) since the baseline (other local processes, not ours)"
+  : >"$tmp/ss-loop"; : >"$tmp/ss-other"
+  while IFS= read -r a; do
+    [ -n "$a" ] || continue
+    if tiy_is_loopback_listener "$a"; then printf '%s\n' "$a" >>"$tmp/ss-loop"; else printf '%s\n' "$a" >>"$tmp/ss-other"; fi
+  done <"$tmp/ss-new"
+  grep -vE '%tailscale0:|^\[?fd7a:' "$tmp/ss-other" >"$tmp/ss-unexpected"
+  unexpected="$(wc -l <"$tmp/ss-unexpected")"
+  [ "$unexpected" = 0 ] && ok "no new TCP listener on any non-tailscale, non-loopback address" || bad "$unexpected new listener(s) on other addresses: $(tr '\n' ' ' <"$tmp/ss-unexpected")"
+  note "$(wc -l <"$tmp/ss-loop") new loopback listener(s) since the baseline (other local processes, not ours)"
+  # Name the owning process (name only) so the owner can see whether it is the node's tailscaled. ss -p needs root, which this script has.
+  if [ -s "$tmp/ss-loop" ]; then
+    ss -ltnpH 2>/dev/null >"$tmp/ss-procs" || true
+    while IFS= read -r a; do
+      pn="$(awk -v a="$a" '$4==a {print}' "$tmp/ss-procs" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n1)"
+      note "new loopback listener $a is owned by process: ${pn:-unknown (not visible)}"
+    done <"$tmp/ss-loop"
+  fi
 else
   bad "no listening-socket baseline at $SS_BEFORE"
 fi
