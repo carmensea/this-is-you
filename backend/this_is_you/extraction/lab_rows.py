@@ -29,6 +29,12 @@ _BOUND_TOKEN = re.compile(rf"^(<=?|>=?|≤|≥){_NUMBER}$")
 _FLAG = re.compile(r"^[\[(*]*(H|L|HH|LL|A|AB|HI|LO|HIGH|LOW|ABN|ABNORMAL|CRITICAL|CRIT|↑|↓)[\])*]*$", re.I)
 _RANGE_SPACES = re.compile(rf"({_NUMBER})\s*(?:-|–|—|\bto\b)\s*({_NUMBER})", re.I)
 _BOUND_SPACES = re.compile(rf"(<=?|>=?|≤|≥)\s+({_NUMBER})")
+# "< OR = 5", "> OR = 5", "< = 5": a limit that is printed with the wording of a reference range, never of a result.
+_OR_EQUALS = re.compile(r"(<|>)\s*(?:OR\s*)?=\s*(?=\d)", re.I)
+_LIMIT_WORDING = re.compile(r"(?:<|>)\s*OR\s*=\s*\d", re.I)
+_GLYPHS = set("▲▼△▽●○■□◆◇⚠")
+# A header row that names both columns. Which comes first says which number is the result and which the range.
+_COLUMN_HEADER = re.compile(r"\bvalue\b.*\b(?:reference range|standard range|normal range|ref range|reference interval)\b|\b(?:reference range|standard range|normal range|ref range|reference interval)\b.*\b(?:your value|value|result)\b", re.I)
 _DATE_LIKE = re.compile(r"\d{1,4}[/-]\d{1,2}[/-]\d{1,4}")
 _NOISE_START = re.compile(r"^(page|phone|fax|tel|dob|mrn|id|account|acct|suite|zip|npi|clia|age|sex|specimen|accession|order|requisition|patient|physician|date|time|collected|reported|received)\b", re.I)
 # Words that start lines around a results table. In a table, a test name is otherwise allowed to be unfamiliar.
@@ -69,8 +75,8 @@ _STRONG = re.compile(r"\b(" + "|".join(_STRONG_LABELS) + r")\b\s*:?\s*", re.I)
 # Short words that are only labels when they are all a line says, or start it with a colon.
 _WEAK_LABELS = {"value": "value", "result": "value", "results": None, "flag": "flag", "units": "unit", "unit": "unit", "component": None, "components": None, "component results": None, "test": None, "test name": None, "name": None}
 _WEAK_COLON = re.compile(r"^(?:(value|result)\s*:?\s+(?=[<>≤≥\d])|(flag|units?)\s*:\s*)(.+)$", re.I)
-_HEADER_WORDS = re.compile(r"\b(?:your value|standard range|reference range|normal range|ref range|reference interval|component results|components?|results?|value|flag|units?|test name|test|name)\b", re.I)
-_TABLE_START = re.compile(r"\b(your value|standard range|component results?)\b", re.I)
+_HEADER_WORDS = re.compile(r"\b(?:your value|standard range|reference range|normal range|ref range|reference interval|component results|components?|results?|value|flag|units?|test name|test|name|lab)\b", re.I)
+_TABLE_START = re.compile(r"\b(your value|standard range|component results?)\b|^\W*component\b.*\bvalue\b.*\breference range\b", re.I)
 
 
 def has_results_table(pages: list[tuple[int, str]]) -> bool:
@@ -130,9 +136,26 @@ class _Cells:
     other_unit: str | None = None
     leftovers: int = 0
     range_from_label: bool = False  # The reference came from a "Standard Range" label, so it is never the result.
+    order: str | None = None  # "value_first" or "range_first", from the table's heading row. None when it is not known.
+    explicit_limit: bool = False  # The text says "< OR = N": that is how a reference limit is printed.
+    swap_doubt: bool = False  # A range and a limit were found with nothing to say which is the result.
+
+
+def column_order(text: str) -> str | None:
+    """Which of Value and Reference Range comes first in a table's heading row."""
+    plain = text.replace("|", " ")
+    if not _COLUMN_HEADER.search(plain):
+        return None
+    value = re.search(r"\b(?:your value|value|result)\b", plain, re.I)
+    ranged = re.search(r"\b(?:reference range|standard range|normal range|ref range|reference interval)\b", plain, re.I)
+    if not value or not ranged:
+        return None
+    return "value_first" if value.start() < ranged.start() else "range_first"
 
 
 def _normalize_spacing(text: str) -> str:
+    text = re.sub(r"\s*\|\s*", " ", text)  # The rules of a drawn table are not part of any cell.
+    text = _OR_EQUALS.sub(lambda m: m[1] + "=", text)
     return _BOUND_SPACES.sub(r"\1\2", _RANGE_SPACES.sub(r"\1-\2", text))
 
 
@@ -148,6 +171,19 @@ def _read_words(words: list[str], cells: _Cells, table: bool) -> None:
                 cells.other_unit = word
         elif _RANGE_TOKEN.match(word) and cells.reference is None:
             cells.reference = word
+        elif _BOUND_TOKEN.match(word) and cells.value is None and cells.reference is not None and _RANGE_TOKEN.match(cells.reference) and not cells.range_from_label:
+            # A range, then a limit. The heading's column order, or the "OR =" wording, says the limit is the reference.
+            if cells.order == "value_first" or (cells.explicit_limit and cells.order != "range_first"):
+                cells.value, cells.reference = cells.reference, word
+            else:
+                cells.value = word
+                cells.swap_doubt = cells.order is None
+        elif _BOUND_TOKEN.match(word) and cells.value is None and cells.reference is None and cells.order == "range_first":
+            cells.reference = word
+        elif _RANGE_TOKEN.match(word) and cells.value is None and cells.reference is not None and cells.order == "range_first" and not _RANGE_TOKEN.match(cells.reference):
+            cells.value = word
+        elif word in _GLYPHS and cells.flag is not None:
+            pass  # The marker printed beside a flag.
         elif table and _RANGE_TOKEN.match(word) and cells.value is None and not cells.range_from_label and _RANGE_TOKEN.match(cells.reference or ""):
             # Two ranges and no value: the first, in the value column, is the result printed as a range ("0-2 /HPF").
             cells.value, cells.reference = cells.reference, word
@@ -184,6 +220,8 @@ def _assess(name: str, cells: _Cells, extra: list[str] | None = None) -> tuple[l
             issues.append(f"{name} could be a percentage or a count, and the printed unit is what says which.")
         else:
             issues.append("This test name is not in the known list. Check it is really a result.")
+    if cells.swap_doubt:
+        issues.append(f"The result and the reference range could not be told apart on this line ({value} and {cells.reference}). Check them against the original.")
     if cells.other_unit:
         issues.append(f"Two different units were printed for this result: {cells.unit} and {cells.other_unit}.")
     if cells.extra_numbers:
@@ -199,7 +237,7 @@ def _assess(name: str, cells: _Cells, extra: list[str] | None = None) -> tuple[l
     return issues, LOW if issues or test is None else (HIGH if cells.reference else MEDIUM)
 
 
-def _parse_row(line: Line, today: date, table: bool = False) -> LabRow | None:
+def _parse_row(line: Line, today: date, table: bool = False, order: str | None = None) -> LabRow | None:
     text = _normalize_spacing(line.text)
     if _DATE_LIKE.search(text):
         return None
@@ -213,7 +251,7 @@ def _parse_row(line: Line, today: date, table: bool = False) -> LabRow | None:
         if index == 0 or index == len(words) or index > 7 or not words[0][0].isalpha() or _NOISE_START.match(words[0]) or any(":" in w for w in words[:index]):
             return None
     name = " ".join(words[:index]).strip(" .:;*")
-    cells = _Cells()
+    cells = _Cells(order=order, explicit_limit=bool(_LIMIT_WORDING.search(line.text)))
     _read_words(words[index:], cells, table)
     if cells.value is None:
         return None
@@ -335,7 +373,7 @@ def _into(pending: _Pending, slot: str | None, text: str) -> bool:
     elif text.lower() == "normal" and cells.value is not None:
         pass  # A flag column saying nothing is wrong. Not a flag.
     else:
-        trial = replace(cells, extra_numbers=list(cells.extra_numbers), leftovers=0)
+        trial = replace(cells, extra_numbers=list(cells.extra_numbers), leftovers=0, explicit_limit=bool(_LIMIT_WORDING.search(text)))
         _read_words(normalized.split(), trial, True)
         if trial.leftovers:
             return False
@@ -355,6 +393,7 @@ def _rows_from_lines(lines: list[Line], today: date) -> list[LabRow]:
     pending: _Pending | None = None
     section = 0
     collection_line: str | None = None
+    order: str | None = None
 
     def add_date_issues(row: LabRow) -> None:
         source = collected or service
@@ -413,8 +452,10 @@ def _rows_from_lines(lines: list[Line], today: date) -> list[LabRow]:
             continue
         if len(rows) >= MAX_ROWS:
             break
+        if (heading := column_order(line.text)) is not None:
+            order = heading
         if not in_table and not _TABLE_START.search(line.text):
-            row = _parse_row(line, today)
+            row = _parse_row(line, today, order=order)
             if row is not None:
                 add(row)
             continue
@@ -444,7 +485,7 @@ def _rows_from_lines(lines: list[Line], today: date) -> list[LabRow]:
                 finish_pending()
                 if not _looks_like_name(parts[0][1], today):
                     continue
-                pending = _Pending(parts[0][1].strip(" .:;*"), line, last_page=line.page)
+                pending = _Pending(parts[0][1].strip(" .:;*"), line, cells=_Cells(order=order), last_page=line.page)
                 parts = parts[1:]
             if pending is not None:
                 for slot, text in parts:
@@ -454,7 +495,7 @@ def _rows_from_lines(lines: list[Line], today: date) -> list[LabRow]:
             continue
 
         # A whole row on one line.
-        row = _parse_row(line, today, table=True) or _word_row(line, today)
+        row = _parse_row(line, today, table=True, order=order) or _word_row(line, today)
         if row is not None:
             finish_pending()
             add(row)
@@ -484,7 +525,7 @@ def _rows_from_lines(lines: list[Line], today: date) -> list[LabRow]:
                     pending.parts.append(line.text)
                     continue
             finish_pending()
-            pending = _Pending(name, line, parts=[line.text], last_page=line.page)
+            pending = _Pending(name, line, cells=_Cells(order=order), parts=[line.text], last_page=line.page)
         else:
             finish_pending()  # Prose. Whatever came before it is finished.
     finish_pending()
